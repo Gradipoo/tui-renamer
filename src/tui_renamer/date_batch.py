@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from collections import Counter
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, tzinfo
 from pathlib import Path
@@ -44,6 +45,9 @@ class DateReviewFile:
     modified: float | None
     locked: bool
     embedded: dict[str, str | None]
+    zone: tzinfo | None = None
+    zone_note: str = ""
+    timezone_issue: str = ""
 
     def is_current(self) -> bool:
         return (
@@ -56,7 +60,7 @@ class DateReviewFile:
         )
 
 
-def _photo_sequence(file: DateReviewFile) -> tuple[str, int] | None:
+def photo_sequence(file: DateReviewFile) -> tuple[str, int] | None:
     if file.revision is None or file.path.suffix.lower() not in IMAGE_SUFFIXES:
         return None
     stem = file.path.stem
@@ -69,13 +73,13 @@ def _photo_sequence(file: DateReviewFile) -> tuple[str, int] | None:
 def suggest_neighbor_date(
     file: DateReviewFile, files: list[DateReviewFile], zone: tzinfo
 ) -> ReconcileCandidate | None:
-    sequence = _photo_sequence(file)
+    sequence = photo_sequence(file)
     if sequence is None:
         return None
     prefix, index = sequence
     neighbors: dict[int, list[DateReviewFile]] = {}
     for other in files:
-        pair = _photo_sequence(other)
+        pair = photo_sequence(other)
         if pair is not None and pair[0] == prefix and abs(pair[1] - index) <= 10:
             neighbors.setdefault(pair[1], []).append(other)
     lower = max((number for number in neighbors if number < index), default=None)
@@ -154,6 +158,9 @@ class DateReviewRow:
     status: str = "Needs review"
     change: DateChange | None = None
     diffs: tuple[DateValueDiff, ...] = ()
+    new_name: str = ""
+    offset: str = ""
+    moment: datetime | None = None
 
     @property
     def fields(self) -> str:
@@ -172,6 +179,25 @@ class DateReviewRow:
         )
 
 
+def _free_review_name(path: Path, name: str, reserved: set[str]) -> str:
+    stem, suffix = os.path.splitext(name)
+    moves_notes = _exists(notes_path_for(path))
+    number = 0
+    while True:
+        if name == path.name:
+            return name
+        target = path.with_name(name)
+        if (
+            name.casefold() not in reserved
+            and not _exists(target)
+            and not (moves_notes and _exists(notes_path_for(target)))
+        ):
+            reserved.add(name.casefold())
+            return name
+        number += 1
+        name = f"{stem}-{number:02d}{suffix}"
+
+
 def review_date_changes(
     files: list[DateReviewFile],
     options: list[tuple[int | None, bool, bool, bool, bool]],
@@ -180,12 +206,27 @@ def review_date_changes(
     prefix: bool,
     exiftool: str | None,
     birth_available: bool,
+    confirmed_zones: set[Path] | None = None,
+    build_name: Callable[[DateReviewFile, ReconcileCandidate], str] | None = None,
+    reserved_names: Iterable[str] = (),
 ) -> list[DateReviewRow]:
     proposed = []
+    reserved = {file.path.name.casefold() for file in files}
+    reserved.update(name.casefold() for name in reserved_names)
+    invalid = set()
     for file, (choice, filenames, _, _, _) in zip(files, options, strict=True):
         name = file.path.name
         if filenames and not file.locked and choice is not None:
-            name = file.dates.proposed_name(file.dates.candidates[choice], use_prefix=prefix)
+            candidate = file.dates.candidates[choice]
+            if build_name is None:
+                name = file.dates.proposed_name(candidate, use_prefix=prefix)
+            elif not candidate.blocked and candidate.precision == "second":
+                name = build_name(file, candidate)
+                if Path(name).name != name or name in {"", ".", ".."} or "\0" in name:
+                    invalid.add(file.path)
+                    name = file.path.name
+                elif name != file.path.name:
+                    name = _free_review_name(file.path, name, reserved)
         proposed.append(file.path.with_name(name))
     claimed = Counter(
         target.name.casefold()
@@ -197,6 +238,10 @@ def review_date_changes(
         files, proposed, options, strict=True
     ):
         lines = [file.path.name]
+        if file.zone_note:
+            lines.append(file.zone_note)
+        if file.timezone_issue:
+            lines.append(file.timezone_issue)
         diffs: list[DateValueDiff] = []
 
         def add_diff(label: str, old: str, new: str) -> None:
@@ -225,7 +270,13 @@ def review_date_changes(
                     lines.append(recommended.warning)
                 lines.append("Choose or confirm a date source with I.")
                 rows.append(
-                    DateReviewRow("\n".join(lines), _display(recommended.moment), recommended.label)
+                    DateReviewRow(
+                        "\n".join(lines),
+                        _display(recommended.moment),
+                        recommended.label,
+                        offset=format_offset(recommended.moment),
+                        moment=recommended.moment,
+                    )
                 )
             continue
         candidate = file.dates.candidates[choice]
@@ -251,6 +302,8 @@ def review_date_changes(
         metadata = capture and candidate.capture and bool(embedded_changes)
         if target != file.path:
             add_diff("Filename", file.path.name, target.name)
+        elif file.path in invalid:
+            lines.append("Proposed filename is invalid. Edit the name before applying.")
         elif filenames and file.locked:
             lines.append("Filename has a staged or locked name")
         elif filenames:
@@ -260,12 +313,12 @@ def review_date_changes(
                 else "Filename needs a complete timestamp"
             )
         if modified:
-            add_diff("Modified time", _clock(file.modified, zone), clock)
+            add_diff("Modified time", _clock(file.modified, file.zone or zone), clock)
             add_diff("Access time", "", clock)
         elif filesystem:
             lines.append("Modified time already matches")
         if birth:
-            add_diff("Creation time", _clock(file.birth, zone), clock)
+            add_diff("Creation time", _clock(file.birth, file.zone or zone), clock)
         if creation and not birth_available:
             lines.append("Creation time write unavailable")
         elif creation and not birth:
@@ -288,7 +341,11 @@ def review_date_changes(
         )
         status = "Needs review"
         change = None
-        if collision:
+        if file.path in invalid:
+            pass
+        elif file.timezone_issue and (confirmed_zones is None or file.path not in confirmed_zones):
+            lines.append("Confirm the date with C or choose a timezone with Z.")
+        elif collision:
             lines.append(
                 "Destination occupied. Choose a different source or exclude Filename with I."
             )
@@ -308,7 +365,17 @@ def review_date_changes(
             lines.append("No changes with these options")
             status = "Match"
         rows.append(
-            DateReviewRow("\n".join(lines), clock, candidate.label, status, change, tuple(diffs))
+            DateReviewRow(
+                "\n".join(lines),
+                clock,
+                candidate.label,
+                status,
+                change,
+                tuple(diffs),
+                target.name,
+                format_offset(moment),
+                moment,
+            )
         )
     return rows
 
@@ -320,12 +387,14 @@ def apply_date_changes(
     zone: tzinfo,
     exiftool: str | None,
     setfile: str | None,
+    completed: set[Path] | None = None,
 ) -> tuple[Batch, dict[Path, Path], list[str], list[str]]:
     batch = Batch("reconcile")
     moved: dict[Path, Path] = {}
     details: list[str] = []
     errors: list[str] = []
     for change in changes:
+        before_errors = len(errors)
         path = change.path
         if change.rename:
             try:
@@ -347,6 +416,8 @@ def apply_date_changes(
                     batch.ops.append(RenameOp(old_notes, new_notes, require_free=True))
             path = change.target
         if not (change.modified or change.birth or change.capture) or change.moment is None:
+            if completed is not None and len(errors) == before_errors and change.rename:
+                completed.add(path)
             continue
         try:
             op = journal.snapshot(path, mode=None if change.capture else "times")
@@ -380,6 +451,8 @@ def apply_date_changes(
                     details.append(f"Creation time set for {path.name}")
             else:
                 errors.append(f"{path.name}: creation time could not be set")
+        if completed is not None and len(errors) == before_errors:
+            completed.add(path)
     return batch, moved, details, errors
 
 

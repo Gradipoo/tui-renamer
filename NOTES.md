@@ -71,4 +71,15 @@ None.
 - The earliest-date preview has its own cancellable metadata worker. Wait for
   `wait_for_reconcile_load` in headless tests before reading planned changes.
   Table previews include all files. Apply uses only the current batch scope, and
-  `C` stages dates by path without changing that scope.
+  `C` stages one date by path. Its explicit batch action is the only shared
+  assignment. Neither changes selection.
+
+- Earliest dates use recorded capture offsets per file. `Z` interprets unzoned
+  clocks, and Ctrl+T affects the display only. Exact instants can be rendered
+  during a fall-back hour. Unzoned clocks require an explicit offset choice
+  when they land in a fold. Compare known instants by timestamp throughout
+  recommendation and staging.
+- Triage completion is stored in `triage.sqlite3` under the platform config
+  directory, keyed by folder and filename. Matching file and sidecar revisions
+  are required to hide a row. Failed operations and undo clear affected records.
+  The likely-finished heuristic is independent of completion records.

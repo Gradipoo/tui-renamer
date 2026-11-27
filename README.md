@@ -277,6 +277,25 @@ lists hidden targets. The view shows visible/total counts and hidden selections.
 Reset in the panel restores all files and filename order. View filters and sorting
 last for the current session only.
 
+## Photo triage
+
+In **Filter and sort**, turn on **Hide completed** to hide files with a saved successful
+rename or reconciliation, and files you explicitly marked reviewed. Use **Mark reviewed**
+on the highlighted row to record a decision without changing the photo. **Show all**
+clears filters so you can find a completed file and **Reopen review**. Completion is
+remembered across sessions. Undo and changes to the file or its sidecars put the affected
+file back in the queue.
+
+**Hide likely finished** is optional. It hides older photos whose complete filename date
+agrees with their recorded capture clock, including a known offset, when no warnings or
+staged edits need attention. Use **Needs date review (R)** or **Timezone needs review (R)**
+to find unresolved rows regardless of completion history. The filter bar reports how many
+files are hidden.
+
+**Apply to visible files** reviews a batch limited to the displayed rows. Regular **Apply**
+continues to use the mode’s normal selection and staging rules. Its confirmation lists
+hidden targets if there are any.
+
 ## Pictures
 
 `P` shows or hides the preview. That choice is remembered, and so is a zoom from `1` through `4`. Preview starts on, and there is no zoom, until you change them. Ctrl+0 resets both. Only the highlighted file is drawn. GIF, video, JPEG XL, and Canon CR3 follow the format rules in the install section. Video needs `ffmpeg` for a single frame. JPEG XL preview uses `djxl` when it is on `PATH`.
@@ -310,6 +329,7 @@ If the picture cannot be drawn, the detail pane stays up and shows the file name
 | `b` | Add the JSON location to the name |
 | `t` | Timestamps at the start, or the end |
 | `x` / `y` | Drop the original name / keep letters and spaces |
+| `#` | Remove digits from the original filename text |
 | `c` `s` `p` `.` | Lowercase, drop symbols, spaces to dashes, dots to dashes |
 | `0` | Reset name options |
 | Ctrl+0 | Reset preview and zoom |
@@ -320,7 +340,12 @@ If the picture cannot be drawn, the detail pane stays up and shows the file name
 | `D` | Filename date mode. Enter sets dates and EXIF |
 | `R` | Earliest date mode. Enter reviews the batch |
 | `I` | Edit the highlighted file in earliest date mode |
-| `C` | Assign one exact timestamp in earliest date mode |
+| `C` | Preview and stage a date for the highlighted file |
+| `J` | Jump to the next visible file that needs date review |
+| `Z` | Interpret unzoned clocks for the photo or its selection |
+| Ctrl+T | Display reviewed timestamps in another zone |
+| Ctrl+R | Mark the highlighted file reviewed or reopen it |
+| Ctrl+Shift+F | Show all files |
 | `M` | Set mtime mode. Enter sets times |
 | `W` | Write the local time and timezone offset |
 | `B` | Write JSON location into EXIF GPS |
@@ -362,45 +387,47 @@ Apply still asks for confirmation, and metadata and file-time write modes remain
 separate.
 
 Press `R` or choose **Earliest dates** in **Metadata and file times**. The
-preview loads in the background. You can move and select files while it reads
-metadata, and Esc cancels the load. Apply becomes available when loading finishes.
-Selecting files changes the Apply scope while all visible previews stay in the
-table. Each row shows the chosen date, source, fields that would change, and status. The
-detail pane shows old values in red and proposed values in green. The earliest date can come
-from the filename, embedded capture metadata, enabled JSON sidecars, or
-filesystem times.
+Files table keeps **File** and **New** together and adds the target date, zone,
+source, changes, and review state. On a narrow pane, use `1` to give the table
+more room or `2` for the full breakdown. The preview loads in the background.
+You can move and select files while it reads metadata. Esc cancels the load.
+
+**New** shows the filename Apply will use, including any required suffix.
+Cleanup, location, name tags, prefix or suffix placement, and staged or locked
+names carry over from Files. An enabled date stamp in `R` uses the reviewed
+timestamp once. **Remove digits** affects the original filename text and leaves
+generated date stamps, collision suffixes, and the extension intact. An empty
+name keeps the original unless another rule supplies a usable stem.
 
 When a filename contains only a date or a minute, a complete timestamp within
 that period can supply the missing precision. A later conflicting date requires
-review. Partial dates alone do not supply a time for a filename or capture tag.
+review. Partial dates can set file times after an explicit choice.
 
-Enter reviews the batch for the selected files, or the whole folder when there
-is no selection. The confirmation counts changes by field and includes hidden
-targets. Ready rows update the filename, modified and access times, creation
-time, and supported embedded dates and offsets together. The filename keeps
-its original text and receives a `YYYY-MM-DD-HHMMSS` stamp when needed. Manual
-or locked names stay in place. Reconcile renames require filesystem hard-link
-support.
+`C` opens the date options with a recommended source highlighted when available.
+Up and Down update the preview. Enter stages the choice for the highlighted file.
+Use **Assign to selection** to stage one exact timestamp across several photos.
+Individual overrides take precedence. Use `I` to choose which fields change or
+skip the file. **Needs review** rows stay out of Apply. Press `J` to move to the
+next one.
 
-Press `C` to choose an exact date from the highlighted file and stage it for
-the selection, or just for the highlighted file if nothing is selected.
-Individual overrides take precedence. Choose **Use automatic dates** in the
-picker to clear the shared assignment for those targets. Enter confirms the
-writes using the current batch scope.
+`T` sets the folder default. `R` uses recorded EXIF and QuickTime offsets when
+available and labels any folder assumption. Use `Z` to interpret unzoned clocks
+for the highlighted file or, when it is selected, its selection. Matching nearby
+photo sequences can suggest an offset. If a daylight-saving clock occurs twice,
+`C` offers both offsets. If a local clock never occurred, choose another source
+or a different interpretation. Ctrl+T changes the display zone only. Its
+conversion leaves pending filenames, file times, and metadata writes as staged.
+Photo timezone overrides and the display zone last for the session.
 
-Use `I` on a highlighted row to stage a different source, turn off individual
-fields, or skip the file. Rows marked **Needs review** stay out of Apply. For
-example, if the winning filesystem date cannot set capture metadata, choose
-an eligible source or turn off the capture write for that file. Partial dates
-can set filesystem times after an explicit choice. Ambiguous local clocks
-require another source.
+**Suggested from neighbors** can appear in `C` or `I`. It uses the nearest
+earlier and later images with the same numbered filename pattern, within ten
+numbers on either side and thirty minutes apart. Estimates can set file times
+and appear in filenames with `-estimated`. Capture metadata requires a reliable
+source.
 
-For a file that needs review, **Suggested from neighbors** can appear in `I`.
-It uses the nearest earlier and later images with the same numbered filename
-pattern, within ten numbers on either side and thirty minutes apart. The
-review shows the two names and timestamps. Accepting the estimate writes it to
-the selected filesystem fields and marks the filename with `-estimated` when
-renaming. Estimated times are excluded from embedded capture writes.
+Enter reviews the selected files or the whole folder if nothing is selected.
+The confirmation lists proposed filenames, changes by field, and hidden targets.
+Reconcile renames require filesystem hard-link support.
 
 Apply and Refresh preserve the current mode, list position, filters, sort,
 selection, and unrelated staging. The highlight follows a renamed file when

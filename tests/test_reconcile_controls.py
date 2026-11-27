@@ -47,7 +47,7 @@ async def test_reconcile_option_and_diff_colors(tmp_path: Path) -> None:
         ]
         assert any(value.startswith("2023-11-14") for value in removed)
         assert any(value.startswith("2020-01-02") for value in added)
-        fields = app._reconcile_table_rows()[0][4]
+        fields = app._reconcile_table_rows()[0][app._column_keys().index("fields")]
         assert fields.style == "green"
         assert "Mtime" in fields.plain
 

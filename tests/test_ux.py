@@ -186,7 +186,9 @@ async def test_apply_keeps_notes_errors_and_reports_notes_undo_limit(
     async with app.run_test(size=(120, 40)) as pilot:
         await wait_for_folder_load(app, pilot)
         app.scan_sessions[str(source)] = ScanSession()
-        monkeypatch.setattr(app, "_write_scan_notes", lambda _paths: ["photo.jpg: notes disk full"])
+        monkeypatch.setattr(
+            app, "_write_scan_notes", lambda _paths, _failed: ["photo.jpg: notes disk full"]
+        )
         app._do_apply([(source, "renamed.jpg")], [])
         assert "Failed: photo.jpg: notes disk full" in app._last_result
         assert "notes contents are not restored" in app._last_result

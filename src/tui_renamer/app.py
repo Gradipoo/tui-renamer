@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import datetime, tzinfo
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from threading import Event
 from time import monotonic
@@ -49,6 +50,7 @@ from tui_renamer.commands import (
     matching_commands,
 )
 from tui_renamer.core import (
+    ESTIMATED_DATE_SUFFIX,
     ZONEINFO_AVAILABLE,
     CollisionIndex,
     DatePlan,
@@ -94,6 +96,7 @@ from tui_renamer.date_batch import (
     apply_date_changes,
     birth_supported,
     file_revision,
+    photo_sequence,
     review_date_changes,
     suggest_neighbor_date,
 )
@@ -155,7 +158,15 @@ from tui_renamer.search import (
     match_span,
     query_hits,
 )
-from tui_renamer.table_view import FILTERS, SORTS, TableView, embedded_capture, matches_view
+from tui_renamer.table_view import (
+    FILTERS,
+    SORTS,
+    TableView,
+    embedded_capture,
+    likely_finished,
+    matches_view,
+)
+from tui_renamer.triage import load_completed, revision_key, save_completed
 from tui_renamer.view_config import ViewState, clear_view, load_view, save_view
 
 TOGGLE_FIELDS = {
@@ -168,6 +179,7 @@ TOGGLE_FIELDS = {
     "t": "use_prefix",
     "x": "strip_original_name",
     "y": "strip_to_text",
+    "#": "remove_digits",
     "c": "remove_caps",
     "s": "remove_special",
     "p": "replace_spaces",
@@ -189,6 +201,7 @@ TOGGLE_TIPS = {
     "replace_spaces": "Spaces become dashes",
     "replace_dots": "Dots to dashes",
     "date_mode": "Set dates from filenames",
+    "remove_digits": "Remove digits from the original filename text",
     "reconcile_mode": "Preview earliest dates across filenames, file times, and metadata",
     "mtime_mode": "Set mtime mode",
     "preview": "Show or hide the preview",
@@ -200,7 +213,10 @@ BUTTON_TIPS = {
     "act-zone": "Choose a timezone",
     "act-write-zone": "Write date and timezone offset",
     "act-gps": "Write JSON location into EXIF",
-    "act-reconcile-date": "Choose one date for the selected files",
+    "act-reconcile-next": "Jump to the next visible file that needs review",
+    "act-photo-zone": "Interpret unzoned timestamps for this photo or selected photos",
+    "act-display-zone": "Display known timestamps in another zone without changing the plan",
+    "act-reconcile-date": "Choose a date for this file or explicitly assign it to the selection",
     "act-edit-reconcile": "Edit date and fields for the highlighted file",
     "act-refresh": "Reload the folder",
     "act-reset": "Reset name options",
@@ -217,6 +233,7 @@ OPTION_FIELDS = (
     ("t", "use_prefix", "Prefix"),
     ("x", "strip_original_name", "Strip"),
     ("y", "strip_to_text", "Text"),
+    ("#", "remove_digits", "Remove digits"),
     ("c", "remove_caps", "lower"),
     ("s", "remove_special", "Remove symbols"),
     ("p", "replace_spaces", "Spaces → dashes"),
@@ -547,16 +564,32 @@ class TimezoneScreen(ModalScreen[str | None]):
         Binding("ctrl+u", "clear_query", show=False),
     ]
 
-    def __init__(self, current: str | None) -> None:
+    def __init__(
+        self,
+        current: str | None,
+        *,
+        title: str = "Select timezone",
+        date: datetime | None = None,
+        suggested_offset: str = "",
+        reset: str = "",
+    ) -> None:
         super().__init__()
-        self.names = list_timezones()
+        self.title = title
+        self.date = date
+        self.suggested_offset = suggested_offset
+        self.reset = reset
+        self.names = ([reset] if reset else []) + list_timezones()
+        if suggested_offset:
+            self.names.insert(bool(reset), suggested_offset)
+        if current and current not in self.names:
+            self.names.insert(bool(reset), current)
         self.current = current or "Local System"
         self.matches = list(self.names)
         self.index = self.names.index(self.current) if self.current in self.names else 0
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
-            yield Static("Select timezone", markup=False)
+            yield Static(self.title, markup=False)
             yield Input(placeholder="Search", id="query")
             yield OptionList(id="zones", markup=False)
             yield Static("", id="tz-hint", markup=False)
@@ -573,9 +606,14 @@ class TimezoneScreen(ModalScreen[str | None]):
     def _refill(self) -> None:
         options = self.query_one("#zones", OptionList)
         options.clear_options()
-        now = datetime.now()
+        date = self.date or datetime.now()
         for name in self.matches:
-            options.add_option(format_tz_display(name, now))
+            label = format_tz_display(
+                name, date, wall_time=self.date is not None and date.tzinfo is None
+            )
+            if name == self.suggested_offset:
+                label = f"{name} (nearby files in the same sequence)"
+            options.add_option(label)
         hint = f"{len(self.matches)} matches"
         if self.matches:
             self.index = min(self.index, len(self.matches) - 1)
@@ -805,7 +843,10 @@ class OptionsPane(Vertical):
             with WrappingRow(id="reconcile-options", classes="option-row"):
                 for ident, label in (
                     ("act-reconcile-date", "C Choose date"),
+                    ("act-reconcile-next", "J Next needs review"),
                     ("act-edit-reconcile", "I Edit highlighted file"),
+                    ("act-photo-zone", "Z Photo timezone"),
+                    ("act-display-zone", "Ctrl+T Display timezone"),
                 ):
                     yield Button(label, id=ident, compact=True, tooltip=BUTTON_TIPS[ident])
             yield Static("Write actions · each asks for confirmation", classes="option-note")
@@ -913,10 +954,10 @@ class RenamerApp(App[None]):
     .-zoom-detail #detail, .-zoom-preview #detail { display: block; }
     #files { width: 1fr; height: 100%; }
     #detail { width: 1fr; height: 100%; }
-    #view-open {
-        height: 1; min-height: 1; width: 100%; border: none; margin: 0 1;
-        content-align: left middle;
-    }
+    #triage-actions { height: 1; }
+    #triage-actions Button { height: 1; min-height: 1; border: none; }
+    #view-open { width: 1fr; content-align: left middle; }
+    #view-all, #view-reviewed { width: auto; }
     #earliest-hint { height: auto; padding: 0 1; }
     #options { height: auto; max-height: 40%; overflow-y: auto; padding: 0 1; }
     #options Collapsible { padding: 0; border: none; }
@@ -1061,6 +1102,8 @@ class RenamerApp(App[None]):
         Binding("ctrl+p", "help", show=False),
         Binding(":", "help", "Commands"),
         Binding("f", "filter_sort", "Filter/sort"),
+        Binding("ctrl+shift+f", "show_all_files", show=False),
+        Binding("ctrl+r", "mark_reviewed", show=False),
         Binding("space", "toggle_select", "Select"),
         Binding("enter", "apply", "Apply"),
         Binding("escape", "escape", show=False),
@@ -1098,6 +1141,7 @@ class RenamerApp(App[None]):
         Binding("t", "toggle('use_prefix')", show=False),
         Binding("x", "toggle('strip_original_name')", show=False),
         Binding("y", "toggle('strip_to_text')", show=False),
+        Binding("#", "toggle('remove_digits')", show=False),
         Binding("c", "toggle('remove_caps')", show=False),
         Binding("s", "toggle('remove_special')", show=False),
         Binding("p", "toggle('replace_spaces')", show=False),
@@ -1111,10 +1155,13 @@ class RenamerApp(App[None]):
         Binding("R", "reconcile_dates", show=False),
         Binding("I", "edit_reconcile", show=False),
         Binding("C", "choose_reconcile_date", show=False),
+        Binding("J", "next_reconcile_issue", show=False),
         Binding("W", "write_timezone", show=False),
         Binding("M", "mtime_mode", show=False),
         Binding("B", "write_geodata", show=False),
         Binding("T", "timezone", show=False),
+        Binding("Z", "photo_timezone", show=False),
+        Binding("ctrl+t", "display_timezone", show=False),
         Binding("u", "undo", show=False),
         Binding("r", "reload_files", show=False),
         Binding("S", "scan_review", show=False),
@@ -1126,6 +1173,7 @@ class RenamerApp(App[None]):
         self.rules = RenameRules()
         self.files: list[Path] = []
         self.table_view = TableView()
+        self._completed = load_completed(directory)
         self._visible: list[int] = []
         self.selected: set[int] = set()
         self.locked: dict[int, str] = {}
@@ -1145,7 +1193,10 @@ class RenamerApp(App[None]):
         self._reconcile_generation = 0
         self._reconcile_cancel = Event()
         self._reconcile_key: tuple[tuple[Path, ...], str | None, bool, str | None] | None = None
-        self._reconcile_cached_rules: tuple[str | None, bool, str | None] | None = None
+        self._reconcile_cached_rules: tuple[object, ...] | None = None
+        self._photo_zones: dict[Path, str] = {}
+        self._display_zone: str | None = None
+        self._suggested_offsets: dict[Path, str] = {}
         self._reconcile_previous_facts: dict[Path, FileFacts] = {}
         self._reconcile_progress = ""
         self._reconcile_previous_modes: tuple[bool, bool] | None = None
@@ -1205,7 +1256,10 @@ class RenamerApp(App[None]):
         with Horizontal(id="body"):
             yield FileTable(id="files")
             yield DetailPane(id="detail")
-        yield Button("Filter and sort", id="view-open", compact=True)
+        with Horizontal(id="triage-actions"):
+            yield Button("Filter and sort", id="view-open", compact=True)
+            yield Button("Show all", id="view-all", compact=True)
+            yield Button("Mark reviewed", id="view-reviewed", compact=True)
         yield Static("", id="earliest-hint", markup=False)
         yield OptionsPane(id="options")
         with Vertical(id="batch-bar"):
@@ -1214,6 +1268,7 @@ class RenamerApp(App[None]):
                 yield Button(
                     "Enter Apply", id="act-apply", compact=True, tooltip=BUTTON_TIPS["act-apply"]
                 )
+                yield Button("Apply to visible files", id="act-apply-visible", compact=True)
                 yield Button("u Undo", id="act-undo", compact=True, tooltip="Session undo only")
                 yield Button(
                     "Last result",
@@ -1341,6 +1396,7 @@ class RenamerApp(App[None]):
         applied_names: Iterable[Path] = (),
     ) -> None:
         self._invalidate_reconcile_load(discard_cached=True)
+        self._completed = load_completed(self.directory)
         old_files = self.files
         selected = self.selected.copy()
         locked = self.locked.copy()
@@ -1371,6 +1427,9 @@ class RenamerApp(App[None]):
                 if (dest := moved.get(path, path)) in alive_paths
             }
         if moved:
+            self._photo_zones = {
+                moved.get(path, path): zone for path, zone in self._photo_zones.items()
+            }
             self._reconcile_overrides = {
                 moved.get(path, path): override
                 for path, override in self._reconcile_overrides.items()
@@ -1424,7 +1483,7 @@ class RenamerApp(App[None]):
     def _set_folder_loading(self, loading: bool) -> None:
         self._loading = loading
         self.query_one("#folder-load-bar").display = loading
-        for selector in ("#body", "#options", "#batch-bar", "#view-open", "#find"):
+        for selector in ("#body", "#options", "#batch-bar", "#triage-actions", "#find"):
             self.query_one(selector).disabled = loading
         self.refresh_bindings()
 
@@ -1542,6 +1601,8 @@ class RenamerApp(App[None]):
         return cached
 
     def preview_for(self, index: int) -> str:
+        if self.reconcile_mode and not self._reconcile_loading and self._reconcile_rows:
+            return self._reconcile_rows[index].new_name or self.files[index].name
         _proposed, resolved = self._name_plan()
         return resolved[index]
 
@@ -1580,6 +1641,7 @@ class RenamerApp(App[None]):
             rules.use_prefix,
             rules.strip_original_name,
             rules.strip_to_text,
+            rules.remove_digits,
             rules.remove_caps,
             rules.remove_special,
             rules.replace_spaces,
@@ -1588,10 +1650,19 @@ class RenamerApp(App[None]):
             rules.datetime_stamp,
         )
 
-    def _proposed_name(self, index: int, stems: CollisionIndex) -> str:
+    def _proposed_name(
+        self,
+        index: int,
+        stems: CollisionIndex,
+        *,
+        reviewed_stamp: str | None = None,
+        original_stem: str | None = None,
+    ) -> str:
         path = self.files[index]
         own = os.path.splitext(path.name)[0]
         if index in self.locked:
+            if reviewed_stamp is not None:
+                return self.locked[index]
             return self._with_collision_base(self.locked[index], own, stems)
         key = str(path)
         accepted = self.scan_accepted.get(key, [])
@@ -1602,12 +1673,13 @@ class RenamerApp(App[None]):
                 parts,
                 accepted=accepted,
             )
-        bare = strip_accepted_suffix(own, accepted)
+        bare = strip_accepted_suffix(original_stem if original_stem is not None else own, accepted)
         stem, _ext = preview_base(
             path.name,
             self.facts_for(path),
             self.rules,
             stem=stems.base(bare, skip=own),
+            reviewed_stamp=reviewed_stamp,
         )
         return apply_scan_suffix(
             path.name,
@@ -1672,33 +1744,106 @@ class RenamerApp(App[None]):
 
         self.push_screen(FilterSortScreen(self.table_view), done)
 
+    def _needs_photo_timezone(self, index: int) -> bool:
+        file = self._reconcile_files[index]
+        return bool(
+            file.timezone_issue
+            and self._reconcile_rows[index].status == "Needs review"
+            and file.path not in self._reconcile_overrides
+            and file.path not in self._reconcile_assigned
+        )
+
+    def action_show_all_files(self) -> None:
+        self.table_view = replace(self.table_view, filters=frozenset(), extension="")
+        self.refresh_view(keep_position=True)
+
+    def _remember_completed(
+        self,
+        paths: Iterable[Path],
+        *,
+        forget: Iterable[Path] = (),
+    ) -> bool:
+        changes = {path.name: None for path in forget}
+        changes.update({path.name: revision_key(path) for path in paths})
+        try:
+            save_completed(self.directory, changes)
+        except (OSError, sqlite3.Error) as error:
+            self.notify(f"Could not save review status: {error}", severity="warning")
+            return False
+        for name, revision in changes.items():
+            if revision is None:
+                self._completed.pop(name, None)
+            else:
+                self._completed[name] = revision
+        return True
+
+    def _is_completed(self, path: Path) -> bool:
+        return path.name in self._completed and self._completed[path.name] == revision_key(path)
+
+    def action_mark_reviewed(self) -> None:
+        if self._loading or self._find_open or not self._visible:
+            return
+        path = self.files[self._cursor]
+        if path.is_symlink() or file_revision(path) is None:
+            self.set_status(f"Cannot record review for {path.name}.")
+            self._update_status()
+            return
+        reviewed = self._is_completed(path)
+        if self._remember_completed([] if reviewed else [path], forget=[path] if reviewed else []):
+            self.set_status(f"{'Reopened' if reviewed else 'Marked reviewed'} · {path.name}")
+        self.refresh_view(keep_position=True)
+
     def _recompute_visible(self, *, fallback_row: int = 0) -> None:
         view = self.table_view
         _proposed, resolved = self._name_plan()
         if self.reconcile_mode and not self._reconcile_loading:
             resolved = [
-                row.change.target.name if row.change else path.name
+                row.new_name or path.name
                 for path, row in zip(self.files, self._reconcile_rows, strict=True)
             ]
         visible = []
         captures = {}
         warnings = {}
+        review_ready = self.reconcile_mode and not self._reconcile_loading
         for index, path in enumerate(self.files):
             facts = self.facts_for(path)
             warning = is_warning(facts, self._neighbor_at(index))
             pending = self.scan_pending.get(str(path))
+            needs_review = not review_ready or self._reconcile_rows[index].status == "Needs review"
+            timezone_review = not review_ready or self._needs_photo_timezone(index)
+            has_staging = (
+                index in self.locked
+                or index in self.manual
+                or pending is not None
+                or (
+                    str(path) in self.scan_suffix
+                    and self._formatted_scan_parts(path) != self.scan_accepted.get(str(path), [])
+                )
+            )
+            completed = (
+                not (review_ready and view.filters & {"needs_review", "timezone_review"})
+                and "hide_completed" in view.filters
+                and not has_staging
+                and self._is_completed(path)
+            )
             if not matches_view(
                 view,
                 path.suffix,
                 facts,
                 warning=warning,
-                changed=(
-                    self._reconcile_rows[index].change is not None
-                    if self.reconcile_mode and not self._reconcile_loading
-                    else self._reconcile_loading or resolved[index] != path.name
-                ),
+                changed=(self._reconcile_loading or resolved[index] != path.name),
                 pending=pending is not None
                 and (pending.moment is not None or bool(pending.description)),
+                needs_review=needs_review,
+                timezone_review=timezone_review,
+                completed=completed,
+                likely=(
+                    "hide_likely" in view.filters
+                    and not has_staging
+                    and not self._neighbor_at(index)
+                    and (not review_ready or not needs_review)
+                    and likely_finished(path.name, facts)
+                ),
             ):
                 continue
             visible.append(index)
@@ -1971,7 +2116,11 @@ class RenamerApp(App[None]):
 
     def _desired_flex(self) -> tuple[int, int]:
         if self.reconcile_mode:
-            return self._flex_width(73, 12, 1), 20
+            if self._table_viewport() >= 128:
+                width = self._flex_width(81, 8, 2)
+            else:
+                width = self._flex_width(16, 4, 2)
+            return width, width
         if self.date_mode:
             return self._flex_width(63, 8, 1), 19
         if self.mtime_mode:
@@ -2032,13 +2181,17 @@ class RenamerApp(App[None]):
 
     def _hit_indexes(self, query: str | None = None) -> list[int]:
         needle = self._search_query if query is None else query
-        resolved = self._name_plan()[1]
+        resolved = (
+            [row.new_name or path.name for path, row in zip(self.files, self._reconcile_rows)]
+            if self.reconcile_mode and not self._reconcile_loading
+            else self._name_plan()[1]
+        )
         names = [(self.files[index].name, resolved[index]) for index in self._visible]
         return [self._visible[row] for row in query_hits(names, needle)]
 
     def _column_keys(self) -> tuple[str, ...]:
         if self.reconcile_mode:
-            return ("mark", "name", "date", "source", "fields", "status")
+            return ("mark", "name", "new", "status", "date", "zone", "source", "fields")
         if self.date_mode:
             return ("mark", "fit", "flag", "miss", "file", "cur", "new", "status")
         if self.mtime_mode:
@@ -2331,6 +2484,12 @@ class RenamerApp(App[None]):
             else self._earliest_hint()
         )
         self.query_one("#earliest-hint", Static).update(hint)
+        reviewed_button = self.query_one("#view-reviewed", Button)
+        reviewed_button.disabled = not self._visible
+        path = self.files[self._cursor] if self._visible else None
+        reviewed_button.label = (
+            "Reopen review" if path and self._is_completed(path) else "Mark reviewed"
+        )
         try:
             self.query_one("#detail-body", Static).update(self._detail_text())
         except NoMatches:
@@ -2379,8 +2538,13 @@ class RenamerApp(App[None]):
             row = self._reconcile_rows[self._cursor]
             status_style = "yellow" if row.status == "Needs review" else "bold"
             result = Text.assemble((row.status, status_style), "\n", format_reconcile_detail(row))
+            if row.moment and self._display_zone:
+                displayed = row.moment.astimezone(resolve_tz(self._display_zone))
+                result.append(
+                    f"\nDisplay only  {displayed:%Y-%m-%d %H:%M:%S} {format_offset(displayed)}"
+                )
             if not self._reconcile_loading:
-                result.append("\n\nC Choose date · I Edit highlighted file", style="dim")
+                result.append("\n\nC Choose date · Z Photo timezone · J Next review", style="dim")
             return result
         facts = self.facts_for(path)
         new_name = self.preview_for(self._cursor)
@@ -2568,6 +2732,9 @@ class RenamerApp(App[None]):
             if self.mtime_mode
             else "Apply names / notes"
         )
+        self.query_one("#act-apply-visible", Button).disabled = (
+            not self._visible or self._loading or self._reconcile_loading
+        )
         apply = self.query_one("#act-apply", Button)
         apply.label = f"Enter {label}"
         apply.disabled = self._reconcile_loading
@@ -2663,7 +2830,10 @@ class RenamerApp(App[None]):
         order = next(label for label, key in SORTS if key == view.sort)
         direction = "descending" if view.descending else "ascending"
         hidden = f"; {hidden_selected} hidden selected" if hidden_selected else ""
-        summary = f"{len(self._visible)}/{total} shown{hidden} | {label} | {order}, {direction}"
+        hidden_count = total - len(self._visible)
+        summary = f"{len(self._visible)}/{total} shown · {hidden_count} hidden{hidden}"
+        summary += f" | {label} | {order}, {direction}"
+        self.query_one("#view-all", Button).disabled = not (view.filters or view.extension)
         button = self.query_one("#view-open", Button)
         button.label = f"Filter and sort: {summary}"
         button.tooltip = summary
@@ -3370,12 +3540,18 @@ class RenamerApp(App[None]):
             return
         run = {
             "act-apply": "apply",
+            "act-apply-visible": "apply_visible",
+            "view-all": "show_all_files",
+            "view-reviewed": "mark_reviewed",
             "act-undo": "undo",
             "act-zone": "timezone",
             "act-write-zone": "write_timezone",
             "view-open": "filter_sort",
             "act-gps": "write_geodata",
             "act-reconcile-date": "choose_reconcile_date",
+            "act-reconcile-next": "next_reconcile_issue",
+            "act-photo-zone": "photo_timezone",
+            "act-display-zone": "display_timezone",
             "act-edit-reconcile": "edit_reconcile",
             "act-refresh": "reload_files",
             "act-reset": "reset_rules",
@@ -3528,8 +3704,8 @@ class RenamerApp(App[None]):
 
     def action_lock(self) -> None:
         self._begin()
-        if self.date_mode or self.mtime_mode or self.reconcile_mode:
-            self.set_status("Date or mtime mode is on.")
+        if self.date_mode or self.mtime_mode or self._reconcile_loading:
+            self.set_status("Names are not available in this view yet.")
             self._update_status()
             return
         if not self._visible:
@@ -3540,8 +3716,11 @@ class RenamerApp(App[None]):
             self.set_status("Unlocked this file")
         else:
             path = self.files[index]
-            new_name = self.manual.get(index) or preview_name(
-                path.name, self.facts_for(path), self.rules
+            new_name = (
+                self.preview_for(index)
+                if self.reconcile_mode
+                else self.manual.get(index)
+                or preview_name(path.name, self.facts_for(path), self.rules)
             )
             if new_name != path.name:
                 self.locked[index] = new_name
@@ -3553,8 +3732,8 @@ class RenamerApp(App[None]):
 
     def action_lock_selected(self) -> None:
         self._begin()
-        if self.date_mode or self.mtime_mode or self.reconcile_mode:
-            self.set_status("Date or mtime mode is on.")
+        if self.date_mode or self.mtime_mode or self._reconcile_loading:
+            self.set_status("Names are not available in this view yet.")
             self._update_status()
             return
         if not self.selected:
@@ -3566,8 +3745,11 @@ class RenamerApp(App[None]):
             if index >= len(self.files) or index in self.locked:
                 continue
             path = self.files[index]
-            new_name = self.manual.get(index) or preview_name(
-                path.name, self.facts_for(path), self.rules
+            new_name = (
+                self.preview_for(index)
+                if self.reconcile_mode
+                else self.manual.get(index)
+                or preview_name(path.name, self.facts_for(path), self.rules)
             )
             if new_name != path.name:
                 self.locked[index] = new_name
@@ -3626,8 +3808,8 @@ class RenamerApp(App[None]):
 
     def action_insert(self) -> None:
         self._begin()
-        if self.visual or self.date_mode or self.mtime_mode or self.reconcile_mode:
-            self.set_status("Cannot enter insert mode while in another mode.")
+        if self.visual or self.date_mode or self.mtime_mode or self._reconcile_loading:
+            self.set_status("Cannot edit the name in this view.")
             self._update_status()
             return
         if not self._visible:
@@ -3708,7 +3890,7 @@ class RenamerApp(App[None]):
             moved[str(dest)] = session
         return moved
 
-    def _write_scan_notes(self, targets: set[Path]) -> list[str]:
+    def _write_scan_notes(self, targets: set[Path], failed: set[Path]) -> list[str]:
         errors: list[str] = []
         for path in targets:
             session = self.scan_sessions.get(str(path))
@@ -3735,6 +3917,7 @@ class RenamerApp(App[None]):
             try:
                 save_notes(notes_path_for(path), payload)
             except OSError as exc:
+                failed.add(path)
                 errors.append(f"{path.name}: {exc}")
         return errors
 
@@ -3792,7 +3975,11 @@ class RenamerApp(App[None]):
                 pairs.append((self.files[index], name))
         return pairs
 
-    def action_apply(self) -> None:
+    def action_apply_visible(self) -> None:
+        if self._visible:
+            self.action_apply(visible_only=True)
+
+    def action_apply(self, *, visible_only: bool = False) -> None:
         if self._loading:
             return
         if self._find_open:
@@ -3804,17 +3991,27 @@ class RenamerApp(App[None]):
             self.set_status("Visual select off")
             self.refresh_view()
             return
+        visible = set(self._visible) if visible_only else None
         if self.reconcile_mode:
-            self._ask_reconcile_dates()
+            self._ask_reconcile_dates(visible)
             return
         if self.date_mode:
-            self._ask_dates()
+            self._ask_dates(visible)
             return
         if self.mtime_mode:
-            self._ask_mtime()
+            self._ask_mtime(visible)
             return
         pairs = [(src, name) for src, name in self._rename_pairs() if src.name != name]
         pending = list(self.scan_pending.values())
+        if visible is not None:
+            names = self._name_plan()[1]
+            pairs = [
+                (self.files[index], names[index])
+                for index in sorted(visible)
+                if self.files[index].name != names[index]
+            ]
+            visible_paths = {self.files[index] for index in visible}
+            pending = [item for item in pending if item.path in visible_paths]
         if not pairs and not pending:
             self.set_status("No changes to apply.")
             self._update_status()
@@ -3859,26 +4056,39 @@ class RenamerApp(App[None]):
                 self.scan_accepted[key] = self._formatted_scan_parts(path)
         note_paths = [path for path in sorted(note_targets) if str(path) in self.scan_sessions]
         notes_changed = bool(note_paths)
-        note_errors = self._write_scan_notes(note_targets)
+        failed: set[Path] = set()
+        completed: set[Path] = set()
+        note_errors = self._write_scan_notes(note_targets, failed)
         errors.extend(note_errors)
         details = [f"Notes write requested: {path.name}" for path in note_paths]
         if pairs:
             outcome = rename_paths(pairs)
             ops.extend(RenameOp(src, dst) for src, dst in outcome.done)
             extra = notes_renames(outcome.done)
+            completed.update(src for src, _dst in outcome.done)
+            failed.update(src for src, _name in pairs if src not in completed)
             if extra:
                 notes_changed = True
                 sidecar_out = rename_paths(extra)
                 errors.extend(sidecar_out.errors)
+                notes_sources = {notes_path_for(src): src for src, _dst in outcome.done}
+                expected = {src: name for src, name in extra}
+                moved_notes = dict(sidecar_out.done)
+                failed.update(
+                    notes_sources[src]
+                    for src, name in expected.items()
+                    if src not in moved_notes or moved_notes[src].name != name
+                )
                 details.extend(
                     f"Notes renamed: {src.name} → {dst.name}" for src, dst in sidecar_out.done
                 )
                 ops.extend(RenameOp(src, dst) for src, dst in sidecar_out.done)
                 name_map = {src.name: dst.name for src, dst in outcome.done}
-                for _src, dst in sidecar_out.done:
+                for src, dst in sidecar_out.done:
                     try:
                         rewrite_pairing_names(dst, name_map)
                     except OSError as exc:
+                        failed.add(notes_sources[src])
                         errors.append(f"{dst.name}: updating notes references failed: {exc}")
             path_map = {src: dst for src, dst in outcome.done}
             renamed = len(outcome.done)
@@ -3891,8 +4101,10 @@ class RenamerApp(App[None]):
         dates = 0
         descs = 0
         for item in pending:
+            before_errors = len(errors)
             path = path_map.get(item.path, item.path)
             if not path.exists():
+                failed.add(item.path)
                 errors.append(f"{path.name}: missing; metadata was not written")
                 continue
             facts = self.facts_for(path)
@@ -3904,11 +4116,14 @@ class RenamerApp(App[None]):
                     f"Skipped capture date: {path.name} already has embedded capture metadata"
                 )
             write_desc = bool(item.description) and path.suffix.lower() in IMAGE_EXTENSIONS
+            if item.description and not write_desc:
+                failed.add(item.path)
             if not write_date and not write_desc:
                 continue
             try:
                 op = self.journal.snapshot(path)
             except OSError as exc:
+                failed.add(item.path)
                 errors.append(f"{path.name}: {exc}")
                 continue
             if write_date and item.moment is not None:
@@ -3927,6 +4142,10 @@ class RenamerApp(App[None]):
                 if not set_filesystem_times(path, item.moment, setfile=self.setfile):
                     errors.append(f"{path.name}: some filesystem times could not be written")
             ops.append(op)
+            if len(errors) == before_errors:
+                completed.add(item.path)
+            else:
+                failed.add(item.path)
         kind = "apply" if pending else "rename"
         batch = Batch(kind, ops)
         if notes_changed:
@@ -3937,6 +4156,10 @@ class RenamerApp(App[None]):
         self.journal.push(batch)
         for item in pending:
             self.scan_pending.pop(str(item.path), None)
+        self._remember_completed(
+            (path_map.get(path, path) for path in completed - failed),
+            forget=note_targets | set(path_map.values()),
+        )
         self.reload_files(path_map=path_map, applied_names=path_map)
         parts: list[str] = []
         if pairs:
@@ -3956,12 +4179,13 @@ class RenamerApp(App[None]):
         self._record_result(" ".join(parts) if parts else "Applied notes.", details, batch)
         self.refresh_view(keep_position=True)
 
-    def _ask_mtime(self) -> None:
-        if not self.selected:
+    def _ask_mtime(self, visible: set[int] | None = None) -> None:
+        scope = self.selected if visible is None else visible
+        if not scope:
             self.set_status("No files selected. Press space to select.")
             self._update_status()
             return
-        indexes = [index for index in sorted(self.selected) if index < len(self.files)]
+        indexes = [index for index in sorted(scope) if index < len(self.files)]
         self._ask(
             f"Set mtime for {len(indexes)} files?"
             + self._hidden_scope(self.files[index] for index in indexes),
@@ -4034,7 +4258,7 @@ class RenamerApp(App[None]):
                 self._invalidate_reconcile_load()
             self._reconcile_previous_modes = None
             return
-        read_rules = self.rules.source_tz, self.rules.use_json_data, self.exiftool
+        read_rules = self._reconcile_read_rules()
         key = (tuple(self.files), *read_rules)
         if self._reconcile_key == key:
             return
@@ -4048,7 +4272,7 @@ class RenamerApp(App[None]):
         }
         previous = (
             {file.path: file for file in self._reconcile_files}
-            if self._reconcile_cached_rules == read_rules
+            if self._reconcile_cached_rules == read_rules[:3]
             else {}
         )
         self._read_reconcile_preview(
@@ -4058,6 +4282,15 @@ class RenamerApp(App[None]):
             self.exiftool,
             previous,
             self._reconcile_cancel,
+            self._photo_zones.copy(),
+        )
+
+    def _reconcile_read_rules(self) -> tuple[object, ...]:
+        return (
+            self.rules.source_tz,
+            self.rules.use_json_data,
+            self.exiftool,
+            tuple(sorted(self._photo_zones.items())),
         )
 
     def _leave_reconcile_load(self, message: str) -> None:
@@ -4077,6 +4310,7 @@ class RenamerApp(App[None]):
         exiftool: str | None,
         previous: dict[Path, DateReviewFile],
         cancel: Event,
+        overrides: dict[Path, str],
     ) -> None:
         try:
             zone = resolve_tz(rules.source_tz)
@@ -4085,9 +4319,8 @@ class RenamerApp(App[None]):
             for path in paths:
                 if cancel.is_set():
                     return
-                files.append(
-                    self._read_reconcile_file(path, rules, zone, exiftool, previous.get(path))
-                )
+                file = self._read_reconcile_file(path, rules, zone, exiftool, previous.get(path))
+                files.append(self._with_photo_zone(file, rules.source_tz, overrides.get(path)))
                 if cancel.is_set():
                     return
                 now = monotonic()
@@ -4124,8 +4357,9 @@ class RenamerApp(App[None]):
             return
         self._reconcile_loading = False
         self._reconcile_previous_modes = None
-        self._reconcile_files = event.files
-        self._reconcile_cached_rules = self.rules.source_tz, self.rules.use_json_data, self.exiftool
+        self._suggested_offsets = self._nearby_offsets(event.files)
+        self._reconcile_files = [self._flag_offset_disagreement(file) for file in event.files]
+        self._reconcile_cached_rules = self._reconcile_read_rules()[:3]
         self._reconcile_previous_facts.clear()
         for file in event.files:
             self._facts[(str(file.path), self.rules.source_tz, self.rules.use_json_data)] = (
@@ -4173,8 +4407,44 @@ class RenamerApp(App[None]):
                 if cached is not None and cached.revision == revision
                 else reconcile_metadata_fields(path, exiftool)
             )
+        return DateReviewFile(
+            path,
+            facts,
+            reconcile_dates(path.name, facts, zone),
+            revision if info is not None else None,
+            sidecar_revision,
+            birth,
+            modified,
+            False,
+            embedded,
+        )
+
+    @staticmethod
+    def _with_photo_zone(
+        file: DateReviewFile,
+        default: str | None,
+        override: str | None,
+    ) -> DateReviewFile:
+        facts = file.facts
+        recorded = facts.capture_offset
+        if override and override.startswith(("+", "-")):
+            hours, minutes = map(int, override[1:].split(":"))
+            zone = timezone(
+                timedelta(minutes=(hours * 60 + minutes) * (-1 if override[0] == "-" else 1))
+            )
+        else:
+            zone = resolve_tz(override) if override else recorded or resolve_tz(default)
+        name = override or default or "Local System"
+        if override:
+            note = f"Unzoned clocks use {name} (photo override)."
+            if recorded is not None:
+                note += f" Recorded capture source: {facts.capture_label}."
+        elif recorded is not None:
+            note = f"Recorded timezone · {facts.capture_label}"
+        else:
+            note = f"Unzoned clocks use {name} (folder default)."
         date_facts = facts
-        if birth is None:
+        if file.birth is None:
             date_facts = replace(
                 facts,
                 candidates=[item for item in facts.candidates if item.label != "birth"],
@@ -4184,23 +4454,149 @@ class RenamerApp(App[None]):
                     else facts.earliest_fallback
                 ),
             )
-        return DateReviewFile(
-            path,
-            facts,
-            reconcile_dates(path.name, date_facts, zone),
-            revision if info is not None else None,
-            sidecar_revision,
-            birth,
-            modified,
-            False,
-            embedded,
+        dates = reconcile_dates(file.path.name, date_facts, zone, per_file_zone=True)
+        issue = ""
+        if any(candidate.blocked for candidate in dates.candidates):
+            issue = "A local clock is ambiguous or does not exist in this timezone."
+        elif not override and not default and facts.capture_wall is not None and recorded is None:
+            issue = "Capture timezone is missing. Confirm the folder assumption or choose a zone."
+        elif (
+            not override
+            and recorded is not None
+            and dates.filename
+            and dates.filename.precision == "second"
+        ):
+            delta = abs(
+                (dates.filename.moment.replace(tzinfo=None) - facts.capture_wall).total_seconds()
+            )
+            if 900 <= delta <= 14 * 3600 and delta % 900 == 0:
+                issue = "Filename and capture clocks differ by a possible timezone offset."
+        return replace(file, dates=dates, zone=zone, zone_note=note, timezone_issue=issue)
+
+    @staticmethod
+    def _nearby_offsets(files: list[DateReviewFile]) -> dict[Path, str]:
+        sequences = {file.path: photo_sequence(file) for file in files}
+        peers: dict[tuple[str, int], list[tuple[datetime, str]]] = {}
+        for file in files:
+            sequence = sequences[file.path]
+            wall, offset = file.facts.capture_wall, file.facts.capture_offset
+            if sequence and wall is not None and offset is not None:
+                peers.setdefault(sequence, []).append(
+                    (wall, format_offset(wall.replace(tzinfo=offset)))
+                )
+        suggestions = {}
+        for file in files:
+            sequence = sequences[file.path]
+            wall = file.facts.capture_wall
+            if not sequence or wall is None or file.facts.capture_offset is not None:
+                continue
+            prefix, number = sequence
+            offsets = {
+                offset
+                for step in range(-10, 11)
+                if step
+                for date, offset in peers.get((prefix, number + step), ())
+                if abs(date - wall) <= timedelta(hours=12)
+            }
+            if len(offsets) == 1:
+                suggestions[file.path] = offsets.pop()
+        return suggestions
+
+    def _flag_offset_disagreement(self, file: DateReviewFile) -> DateReviewFile:
+        suggested = self._suggested_offsets.get(file.path)
+        if (
+            suggested
+            and file.zone
+            and file.facts.capture_wall
+            and file.path not in self._photo_zones
+        ):
+            assumed = format_offset(file.facts.capture_wall.replace(tzinfo=file.zone))
+            if suggested != assumed and not file.timezone_issue:
+                return replace(
+                    file,
+                    timezone_issue=(
+                        f"Nearby photos use {suggested}; folder default gives {assumed}."
+                    ),
+                )
+        return file
+
+    def action_photo_timezone(self) -> None:
+        if (
+            not self.reconcile_mode
+            or self._reconcile_loading
+            or not self._visible
+            or self._find_open
+        ):
+            return
+        file = self._reconcile_files[self._cursor]
+        indexes = sorted(self.selected) if self._cursor in self.selected else [self._cursor]
+        targets = [self.files[index] for index in indexes]
+        reset = "Use recorded offset or folder default"
+
+        def stage(name: str | None) -> None:
+            if name is None:
+                return
+            for path in targets:
+                if name == reset:
+                    self._photo_zones.pop(path, None)
+                else:
+                    self._photo_zones[path] = name
+                self._reconcile_assigned.pop(path, None)
+                override = self._reconcile_overrides.get(path)
+                if override is not None and override[0] is not None:
+                    self._reconcile_overrides.pop(path)
+            self.set_status(f"Updated timezone interpretation for {len(targets)} files.")
+            self.refresh_view(keep_position=True)
+
+        title = (
+            f"Interpret unzoned clocks · {len(targets)} selected files"
+            if len(targets) > 1
+            else (f"Interpret unzoned clocks · {file.path.name}")
+        )
+        self.push_screen(
+            TimezoneScreen(
+                self._photo_zones.get(file.path) or reset,
+                title=title,
+                reset=reset,
+                date=file.facts.capture_wall
+                or (file.dates.filename.moment if file.dates.filename else None),
+                suggested_offset=self._suggested_offsets.get(file.path, ""),
+            ),
+            stage,
+        )
+
+    def action_display_timezone(self) -> None:
+        if (
+            not self.reconcile_mode
+            or self._reconcile_loading
+            or not self._visible
+            or self._find_open
+        ):
+            return
+        reset = "Show each photo’s timezone"
+
+        def display(name: str | None) -> None:
+            if name is None:
+                return
+            self._display_zone = None if name == reset else name
+            self.set_status(f"Date display: {name}. Apply targets are unchanged.")
+            self.refresh_view(keep_position=True)
+
+        self.push_screen(
+            TimezoneScreen(
+                self._display_zone or reset,
+                title="Display dates in timezone",
+                reset=reset,
+                date=self._reconcile_rows[self._cursor].moment,
+            ),
+            display,
         )
 
     def _with_assigned_date(self, file: DateReviewFile) -> DateReviewFile:
         candidate = self._reconcile_assigned.get(file.path)
         override = self._reconcile_overrides.get(file.path)
         individual = override[0] if override is not None else None
-        zone = self.target_zone()
+        zone = file.zone or self.target_zone()
         chosen = assigned_reconcile_candidate(candidate, zone) if candidate is not None else None
         options = file.dates.candidates
         if individual is not None and individual.assigned:
@@ -4217,6 +4613,8 @@ class RenamerApp(App[None]):
     def _reconcile_options(self, file: DateReviewFile) -> tuple[int | None, bool, bool, bool, bool]:
         override = self._reconcile_overrides.get(file.path)
         candidate = override[0] if override is not None else file.dates.recommended
+        if candidate is not None and candidate.assigned:
+            candidate = assigned_reconcile_candidate(candidate, file.zone or self.target_zone())
         if override is None and candidate is not None and candidate.precision != "second":
             candidate = None
         choice = None
@@ -4236,37 +4634,54 @@ class RenamerApp(App[None]):
         return (choice, *fields)
 
     def _review_reconcile(
-        self, files: list[DateReviewFile], options: list[tuple[int | None, bool, bool, bool, bool]]
+        self,
+        files: list[DateReviewFile],
+        options: list[tuple[int | None, bool, bool, bool, bool]],
+        *,
+        reserved_names: Iterable[str] = (),
     ) -> list[DateReviewRow]:
-        locked_paths = {
-            self.files[index]
-            for index in self.locked.keys() | self.manual.keys()
-            if 0 <= index < len(self.files)
-        }
+        indexes = {path: index for index, path in enumerate(self.files)}
+        stems = self._collision_index()
+
+        def build_name(file: DateReviewFile, candidate: ReconcileCandidate) -> str:
+            stamp = filename_clock_text(candidate.moment)
+            if candidate.inferred or (
+                file.dates.filename and file.dates.filename.inferred and not candidate.capture
+            ):
+                stamp += ESTIMATED_DATE_SUFFIX
+            stem = file.path.stem
+            if file.dates.stamp_span is not None:
+                start, end = file.dates.stamp_span
+                stem = (stem[:start] + stem[end:]).strip("-_. ")
+            return self._proposed_name(
+                indexes[file.path], stems, reviewed_stamp=stamp, original_stem=stem
+            )
+
+        confirmed_zones = set(self._reconcile_overrides) | set(self._reconcile_assigned)
         return review_date_changes(
-            [replace(file, locked=file.path in locked_paths) for file in files],
+            files,
             options,
             zone=self.target_zone(),
             prefix=self.rules.use_prefix,
             exiftool=self.exiftool,
             birth_available=birth_supported(self.setfile),
+            build_name=build_name,
+            confirmed_zones=confirmed_zones,
+            reserved_names=reserved_names,
         )
 
     def _plan_reconcile_rows(self) -> None:
         all_indexes = set(range(len(self.files)))
-        scope = self.selected & all_indexes if self.selected else all_indexes
-        self._reconcile_scope = scope
-        rows = [DateReviewRow("Choose a date with I or C.") for _ in self.files]
-        for indexes in (sorted(scope), sorted(all_indexes - scope)):
-            files = [self._with_assigned_date(self._reconcile_files[index]) for index in indexes]
-            options = [self._reconcile_options(file) for file in files]
-            reviewed = self._review_reconcile(files, options)
-            for index, file, row in zip(indexes, files, reviewed, strict=True):
-                override = self._reconcile_overrides.get(file.path)
-                if override and override[0] is None:
-                    row = DateReviewRow("File skipped by override.", status="Skipped")
-                rows[index] = row
-        self._reconcile_rows = rows
+        self._reconcile_scope = self.selected & all_indexes if self.selected else all_indexes
+        files = [self._with_assigned_date(file) for file in self._reconcile_files]
+        options = [self._reconcile_options(file) for file in files]
+        self._reconcile_rows = self._review_reconcile(files, options)
+        for index, file in enumerate(files):
+            override = self._reconcile_overrides.get(file.path)
+            if override and override[0] is None:
+                self._reconcile_rows[index] = DateReviewRow(
+                    "File skipped by override.", status="Skipped"
+                )
 
     def _reconcile_issue_count(self) -> int:
         return sum(
@@ -4278,10 +4693,12 @@ class RenamerApp(App[None]):
         for label, key, width in (
             ("Sel", "mark", 3),
             ("File", "name", self._name_width),
-            ("Target date", "date", 19),
-            ("Source", "source", 15),
-            ("Fields to update", "fields", 24),
+            ("New", "new", self._new_width),
             ("State", "status", 13),
+            ("Target date", "date", 19),
+            ("Zone", "zone", 7),
+            ("Source", "source", 15),
+            ("Changes", "fields", 24),
         ):
             table.add_column(label, key=key, width=width)
 
@@ -4290,10 +4707,20 @@ class RenamerApp(App[None]):
             (
                 "✓" if index in self.selected else "",
                 fit_middle(path.name, self._name_width),
-                row.date[:19],
+                self._styled(
+                    row.new_name or path.name,
+                    self._new_width,
+                    "green" if row.new_name and row.new_name != path.name else "dim",
+                ),
+                Text(row.status, style="yellow" if row.status == "Needs review" else ""),
+                row.moment.astimezone(resolve_tz(self._display_zone)).strftime("%Y-%m-%d %H:%M:%S")
+                if row.moment and self._display_zone
+                else row.date[:19],
+                format_offset(row.moment.astimezone(resolve_tz(self._display_zone)))
+                if row.moment and self._display_zone
+                else row.offset,
                 fit_middle(row.source, 15),
                 Text(row.fields, style="green" if row.change is not None else "dim"),
-                Text(row.status, style="yellow" if row.status == "Needs review" else ""),
             )
             for index, (path, row) in enumerate(zip(self.files, self._reconcile_rows, strict=True))
         ]
@@ -4308,44 +4735,114 @@ class RenamerApp(App[None]):
             or not self._reconcile_files
         ):
             return
-        source = self._reconcile_files[self._cursor]
-        targets = [self.files[index] for index in self._targets()]
-        candidates = [
-            item
-            for item in source.dates.candidates
-            if item.precision == "second" and not item.blocked
-        ]
+        source = self._reconcile_date_options()
+        selection = [self.files[index] for index in sorted(self.selected)]
+        candidates = [item for item in source.dates.candidates if not item.blocked]
         choices = [
             f"{item.label} · {item.moment:%Y-%m-%d %H:%M:%S} {format_offset(item.moment)}"
+            + (f" · {item.warning}" if item.warning else "")
             for item in candidates
         ]
+        current, *fields = self._reconcile_options(source)
+        current_candidate = (
+            source.dates.candidates[current] if current is not None else source.dates.recommended
+        )
+        if (
+            fields[-1]
+            and source.embedded
+            and source.path not in self._reconcile_overrides
+            and current_candidate is not None
+            and not current_candidate.capture
+        ):
+            evidence = [item for item in candidates if item.capture and not item.inferred]
+            if len({item.moment.timestamp() for item in evidence}) == 1:
+                current_candidate = evidence[0]
+        recommended = current_candidate in candidates
+        initial = candidates.index(current_candidate) if recommended else len(candidates)
 
-        def stage(index: int | None) -> None:
-            if index is None:
-                return
+        def describe(index: int) -> Text:
             if index == len(candidates):
-                for path in targets:
-                    self._reconcile_assigned.pop(path, None)
-                self.set_status("Automatic dates restored for the chosen files.")
-            elif not source.is_current() or (
+                return Text("Restore automatic date and field choices for the target.")
+            file = replace(
+                source, dates=replace(source.dates, candidates=tuple(candidates)), timezone_issue=""
+            )
+            return format_reconcile_detail(self._preview_reconcile_choice(file, (index, *fields)))
+
+        def stage(result: tuple[int, bool] | None) -> None:
+            if result is None:
+                return
+            index, batch = result
+            targets = selection if batch else [source.path]
+            if not source.is_current() or (
                 self.rules.use_json_data
                 and takeout_sidecar(source.path, json_candidates(source.path))
                 != source.facts.sidecar
             ):
                 self._invalidate_reconcile_load()
                 self.set_status("The date source changed. Check the refreshed preview.")
-            else:
+            elif index == len(candidates):
                 for path in targets:
-                    self._reconcile_assigned[path] = candidates[index]
+                    self._reconcile_assigned.pop(path, None)
+                    if not batch:
+                        self._reconcile_overrides.pop(path, None)
+                self.set_status("Automatic dates restored for the chosen files.")
+            elif batch and candidates[index].precision != "second":
+                self.set_status("Choose a date with seconds to assign it to the selection.")
+            else:
+                if batch:
+                    for path in targets:
+                        self._reconcile_assigned[path] = candidates[index]
+                else:
+                    self._reconcile_overrides[source.path] = (candidates[index], *fields)
                 self.set_status(f"Staged the chosen timestamp for {len(targets)} files.")
             self.refresh_view(keep_position=True)
 
         self.push_screen(
             ChooseReconcileDateScreen(
-                source.path.name, self.rules.source_tz or "Local system", len(targets), choices
+                source.path.name,
+                len(selection),
+                choices,
+                initial,
+                describe,
+                recommended=recommended,
             ),
             stage,
         )
+
+    def _preview_reconcile_choice(
+        self,
+        file: DateReviewFile,
+        choice: tuple[int | None, bool, bool, bool, bool],
+    ) -> DateReviewRow:
+        # Only earlier rows can have claimed a different name before this one.
+        reserved = [path.name for path in self.files]
+        reserved.extend(
+            row.new_name for row in self._reconcile_rows[: self._cursor] if row.new_name
+        )
+        (row,) = self._review_reconcile([file], [choice], reserved_names=reserved)
+        return row
+
+    def _reconcile_date_options(self) -> DateReviewFile:
+        file = self._with_assigned_date(self._reconcile_files[self._cursor])
+        if self._reconcile_rows[self._cursor].status == "Needs review":
+            suggestion = suggest_neighbor_date(
+                file, self._reconcile_files, file.zone or self.target_zone()
+            )
+            if suggestion is not None and suggestion not in file.dates.candidates:
+                dates = replace(file.dates, candidates=(*file.dates.candidates, suggestion))
+                file = replace(file, dates=dates)
+        return file
+
+    def action_next_reconcile_issue(self) -> None:
+        if not self.reconcile_mode or self._reconcile_loading or not self._visible:
+            return
+        position = self._visible.index(self._cursor)
+        for index in self._visible[position + 1 :] + self._visible[: position + 1]:
+            if self._reconcile_rows[index].status == "Needs review":
+                self.query_one(FileTable).move_cursor(row=self._visible.index(index))
+                return
+        self.set_status("No visible files need date review.")
+        self._update_status()
 
     def action_edit_reconcile(self) -> None:
         if (
@@ -4357,12 +4854,7 @@ class RenamerApp(App[None]):
             or not self._reconcile_files
         ):
             return
-        file = self._with_assigned_date(self._reconcile_files[self._cursor])
-        if self._reconcile_rows[self._cursor].status == "Needs review":
-            suggestion = suggest_neighbor_date(file, self._reconcile_files, self.target_zone())
-            if suggestion is not None and suggestion not in file.dates.candidates:
-                dates = replace(file.dates, candidates=(*file.dates.candidates, suggestion))
-                file = replace(file, dates=dates)
+        file = self._reconcile_date_options()
         initial, filenames, filesystem, birth, capture = self._reconcile_options(file)
         choices = [
             f"{item.label} · {item.moment:%Y-%m-%d %H:%M:%S} {format_offset(item.moment)}"
@@ -4372,8 +4864,9 @@ class RenamerApp(App[None]):
         def describe(
             selected: list[int | None], name: bool, times: bool, creation: bool, metadata: bool
         ) -> tuple[str, list[str | Text], bool]:
-            (row,) = self._review_reconcile(
-                [file], [(selected[0], name, times, creation, metadata)]
+            chosen = replace(file, timezone_issue="") if selected[0] is not None else file
+            row = self._preview_reconcile_choice(
+                chosen, (selected[0], name, times, creation, metadata)
             )
             summary = f"{row.status} · {row.fields}" if row.change is not None else row.status
             return summary, [format_reconcile_detail(row)], row.change is not None
@@ -4400,15 +4893,16 @@ class RenamerApp(App[None]):
             stage,
         )
 
-    def _ask_reconcile_dates(self) -> None:
+    def _ask_reconcile_dates(self, visible: set[int] | None = None) -> None:
         if self._reconcile_loading:
             return
+        scope = self._reconcile_scope if visible is None else visible
         changes = [
             change
-            for index in sorted(self._reconcile_scope)
+            for index in sorted(scope)
             if (change := self._reconcile_rows[index].change) is not None
         ]
-        issues = self._reconcile_issue_count()
+        issues = sum(self._reconcile_rows[index].status == "Needs review" for index in scope)
         if not changes:
             self.set_status(f"No ready changes. {issues} need review.")
             self._update_status()
@@ -4416,7 +4910,7 @@ class RenamerApp(App[None]):
         files = {file.path: file for file in self._reconcile_files}
         zone = self.target_zone()
         question = (
-            f"Apply earliest dates to {len(changes)} of {len(self._reconcile_scope)} files?\n"
+            f"Apply earliest dates to {len(changes)} of {len(scope)} files?\n"
             f"{sum(item.rename for item in changes)} names · "
             f"{sum(item.modified for item in changes)} modified and access times · "
             f"{sum(item.birth for item in changes)} creation times · "
@@ -4424,6 +4918,9 @@ class RenamerApp(App[None]):
             f"{issues} need review. Session undo available until quit."
             + self._hidden_scope(item.path for item in changes)
         )
+        renames = [f"{item.path.name} → {item.target.name}" for item in changes if item.rename]
+        if renames:
+            question += "\n\nProposed filenames\n" + "\n".join(renames)
 
         def confirm() -> None:
             if any(
@@ -4447,21 +4944,34 @@ class RenamerApp(App[None]):
         self._ask(question, confirm)
 
     def _do_reconcile_dates(self, changes: list[DateChange], zone: tzinfo) -> None:
+        completed: set[Path] = set()
         batch, moved, details, errors = apply_date_changes(
-            changes, self.journal, zone=zone, exiftool=self.exiftool, setfile=self.setfile
+            changes,
+            self.journal,
+            zone=zone,
+            exiftool=self.exiftool,
+            setfile=self.setfile,
+            completed=completed,
+        )
+        locked_paths = {self.files[index] for index in self.locked if index < len(self.files)}
+        for path in (completed & moved.keys()) - locked_paths:
+            if str(path) in self.scan_suffix:
+                self.scan_accepted[str(path)] = self._formatted_scan_parts(path)
+        self._remember_completed(
+            (moved.get(path, path) for path in completed),
+            forget=[path for item in changes for path in (item.path, item.target)],
         )
         self.journal.push(batch)
-        self.reload_files(path_map=moved)
+        self.reload_files(path_map=moved, applied_names=moved)
         message = f"Reconciled dates and names. {len(details)} changes, {len(errors)} failures."
         details.extend(f"Failed: {error}" for error in errors)
         self._record_result(message, details, batch)
         self.refresh_view(keep_position=True)
 
-    def _ask_dates(self) -> None:
-        if self.selected:
-            paths = [
-                self.files[index] for index in sorted(self.selected) if index < len(self.files)
-            ]
+    def _ask_dates(self, visible: set[int] | None = None) -> None:
+        scope = self.selected if visible is None else visible
+        if scope:
+            paths = [self.files[index] for index in sorted(scope) if index < len(self.files)]
         else:
             paths = list(self.files)
         plan = plan_filename_dates(paths, self.plan_zone())
@@ -4722,6 +5232,15 @@ class RenamerApp(App[None]):
             self.set_status("Nothing to undo.")
             self._update_status()
             return
+        if last is not None:
+            self._remember_completed(
+                (),
+                forget=(
+                    path
+                    for op in last.ops
+                    for path in ((op.src, op.dst) if isinstance(op, RenameOp) else (op.path,))
+                ),
+            )
         self.reload_files(path_map=result.renamed)
         message = (
             f"Undid {BATCH_LABEL.get(result.kind, result.kind)} ({result.restored} steps restored)."

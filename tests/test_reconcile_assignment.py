@@ -4,7 +4,7 @@ import os
 from datetime import datetime, timezone
 
 import pytest
-from textual.widgets import Select
+from textual.widgets import OptionList
 
 from conftest import wait_for_folder_load, wait_for_reconcile_load
 from tui_renamer.app import RenamerApp
@@ -28,13 +28,18 @@ async def test_chosen_date_only_stages_for_targets(tmp_path, selection):
         assert all(row.status == "Update" for row in app._reconcile_rows)
         await pilot.press("C")
         assert isinstance(app.screen, ChooseReconcileDateScreen)
-        assert app.screen.count == (len(selection) or 1)
-        app.screen.query_one("#choose-date-source", Select).value = 0
-        await pilot.pause()
-        await pilot.click("#choose-date-stage")
+        assert app.screen.count == len(selection)
+        assert app.screen.query_one("#choose-date-source", OptionList).highlighted == 0
+        if selection:
+            await pilot.click("#choose-date-batch")
+        else:
+            await pilot.press("enter")
         await pilot.pause()
         assert not app.journal.batches
-        assert set(app._reconcile_assigned) == {app.files[index] for index in selection or {0}}
+        if selection:
+            assert set(app._reconcile_assigned) == {app.files[index] for index in selection}
+        else:
+            assert set(app._reconcile_overrides) == {app.files[0]}
         assert app._reconcile_rows[1].date.startswith("2000" if selection else "2001")
         assert app._reconcile_rows[2].date.startswith("2002")
         if selection:

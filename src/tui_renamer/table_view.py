@@ -5,7 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 
-from tui_renamer.core import FileFacts, disagreements
+from tui_renamer.core import (
+    FileFacts,
+    disagreements,
+    estimated_filename_date,
+    parse_filename_datetime,
+)
 
 FILTERS = (
     ("missing_capture", "Missing embedded capture date"),
@@ -13,6 +18,10 @@ FILTERS = (
     ("warning", "Warnings"),
     ("changed", "Changed filename"),
     ("pending", "Pending metadata"),
+    ("needs_review", "Needs date review (R)"),
+    ("timezone_review", "Timezone needs review (R)"),
+    ("hide_completed", "Hide completed"),
+    ("hide_likely", "Hide likely finished"),
 )
 SORTS = (
     ("Filename", "name"),
@@ -45,6 +54,25 @@ def embedded_capture(facts: FileFacts) -> datetime | None:
     )
 
 
+def likely_finished(name: str, facts: FileFacts) -> bool:
+    wall, precision = parse_filename_datetime(name)
+    if (
+        precision != "second"
+        or estimated_filename_date(name)
+        or facts.capture_offset is None
+        or facts.capture_wall is None
+        or wall != facts.capture_wall.replace(microsecond=0)
+        or facts.json_error
+    ):
+        return False
+    captured = facts.capture_wall.replace(tzinfo=facts.capture_offset).timestamp()
+    return all(
+        abs(item.instant.timestamp() - captured) < 1
+        for item in facts.candidates
+        if item.capture and item.instant is not None and item.label != "Filename"
+    )
+
+
 def matches_view(
     view: TableView,
     suffix: str,
@@ -53,6 +81,10 @@ def matches_view(
     warning: bool,
     changed: bool,
     pending: bool,
+    needs_review: bool = True,
+    timezone_review: bool = True,
+    completed: bool = False,
+    likely: bool = False,
 ) -> bool:
     extension = view.extension.strip().lower().lstrip(".")
     if extension and suffix.lower().lstrip(".") != extension:
@@ -63,5 +95,9 @@ def matches_view(
         "warning": warning,
         "changed": changed,
         "pending": pending,
+        "needs_review": needs_review,
+        "timezone_review": timezone_review,
+        "hide_completed": not completed,
+        "hide_likely": not likely,
     }
     return all(flags.get(key, False) for key in view.filters)
