@@ -85,3 +85,13 @@ None.
   directory, keyed by folder and filename. Matching file and sidecar revisions
   are required to hide a row. Failed operations and undo clear affected records.
   The likely-finished heuristic is independent of completion records.
+
+
+- `R` reserves filename seconds for the whole folder before choosing duplicate
+  stamp adjustments. The allocator groups the filename's local wall times and
+  keeps the chosen instant for file times and metadata. Reuse existing allocated
+  seconds within the group after a partial Apply. The date picker uses the same
+  plan, including occupied seconds outside the current selection.
+- An explicitly selected filename minute can produce a stamp with `:00` and
+  `-estimated`. Keep the marker when renaming without reliable capture evidence
+  so a later filename-date write cannot turn the assumed clock into capture EXIF.

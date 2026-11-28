@@ -392,8 +392,12 @@ source, changes, and review state. On a narrow pane, use `1` to give the table
 more room or `2` for the full breakdown. The preview loads in the background.
 You can move and select files while it reads metadata. Esc cancels the load.
 
-**New** shows the filename Apply will use, including any required suffix.
-Cleanup, location, name tags, prefix or suffix placement, and staged or locked
+**New** shows the filename Apply will use. When generated timestamps share a
+second, `R` allocates the next free filename seconds in folder order. It reserves
+existing stamps and the start of each other group, even for files outside the
+selection. **Name +1s** shows an adjustment. File times and capture metadata
+use the chosen timestamp. Cleanup, location, name tags, prefix or suffix placement,
+and staged or locked
 names carry over from Files. An enabled date stamp in `R` uses the reviewed
 timestamp once. **Remove digits** affects the original filename text and leaves
 generated date stamps, collision suffixes, and the extension intact. An empty
@@ -404,11 +408,13 @@ can supply the missing precision, even if a filesystem timestamp is earlier.
 Capture clocks that differ by more than 15 seconds require review. An exact time
 outside the filename's minute can be staged automatically when two recorded
 sources agree within 15 seconds and both fall within 15 seconds of that minute.
-Partial dates can set file times after an explicit choice.
+An explicit minute-only choice uses `:00` for the filename and file times.
+The green preview shows the change, and `-estimated` marks the assumed time in the
+filename. Capture metadata is kept. Day-only choices can set file times.
 
 The **State / action** column shows why a row needs review and which key to use.
-`C` opens at the first date option, with the recommendation or available estimate
-first. Use `j`/`k` or the arrow keys to preview a choice. Enter stages it for the
+`C` lists dates from earliest to latest by absolute time and labels the recommended
+candidate. Use `j`/`k` or the arrow keys to preview a choice. Enter stages it for the
 highlighted file. **Restore automatic choice** appears when an override exists
 and previews what clearing the override will do.
 Use **Assign to selection** to stage one exact timestamp across several photos.
@@ -416,8 +422,9 @@ Individual overrides take precedence. Use `I` to choose which fields change or
 skip the file. **Needs review** rows stay out of Apply. Press `J` to move to the
 next one.
 
-`T` sets the folder default. `R` uses recorded EXIF and QuickTime offsets when
-available and labels any folder assumption. Use `Z` to interpret unzoned clocks
+**Photo zone** reports the recorded offset, folder assumption, photo override, or
+unresolved timezone. `T` sets the folder default. `R` uses recorded EXIF and
+QuickTime offsets when available. Use `Z` to interpret unzoned clocks
 for the highlighted file or, when it is selected, its selection. Matching nearby
 photo sequences can suggest an offset. If a daylight-saving clock occurs twice,
 `C` offers both offsets. If a local clock never occurred, choose another source

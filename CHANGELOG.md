@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.1.23
+
+- List date choices in chronological order and label the recommendation.
+- Preview an explicit minute-only choice in green with assumed seconds and preserve capture metadata.
+- Show the photo's recorded, assumed, overridden, or unresolved timezone in Files.
+- Allocate the next free filename second for duplicate timestamps while preserving the chosen file and capture times.
+
 ## 0.1.22
 
 - Fill missing filename times from matching recorded capture timestamps before considering older filesystem clocks.

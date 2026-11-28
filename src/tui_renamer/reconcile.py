@@ -27,6 +27,10 @@ class ReconcileCandidate:
     inferred: bool = False
 
     @property
+    def can_name(self) -> bool:
+        return not self.blocked and self.precision in {"minute", "second"}
+
+    @property
     def recorded_capture(self) -> bool:
         return (
             self.capture
@@ -49,11 +53,13 @@ class Reconciliation:
     reason: str = ""
 
     def proposed_name(self, candidate: ReconcileCandidate, *, use_prefix: bool = True) -> str:
-        if candidate.blocked or candidate.precision != "second":
+        if not candidate.can_name:
             return self.name
         stamp = filename_clock_text(candidate.moment)
-        if candidate.inferred or (
-            self.filename and self.filename.inferred and not candidate.capture
+        if (
+            candidate.precision == "minute"
+            or candidate.inferred
+            or (self.filename and self.filename.inferred and not candidate.capture)
         ):
             stamp += ESTIMATED_DATE_SUFFIX
         if self.stamp_span is not None:
@@ -63,7 +69,7 @@ class Reconciliation:
         return f"{stamp}-{stem}{suffix}" if use_prefix else f"{stem}-{stamp}{suffix}"
 
 
-def _clock_warning(wall: datetime, zone: tzinfo) -> str:
+def clock_warning(wall: datetime, zone: tzinfo) -> str:
     instants = set()
     for fold in (0, 1):
         instant = wall.replace(tzinfo=zone, fold=fold).astimezone(timezone.utc)
@@ -80,13 +86,13 @@ def _candidate(
     label: str, moment: datetime, precision: str, capture: bool, *, known: bool = False
 ) -> ReconcileCandidate:
     warning = (
-        "" if known else _clock_warning(moment.replace(tzinfo=None, microsecond=0), moment.tzinfo)
+        "" if known else clock_warning(moment.replace(tzinfo=None, microsecond=0), moment.tzinfo)
     )
     blocked = bool(warning) or precision not in {"date", "minute", "second"}
     if not warning:
         warning = {
             "date": "Date only. The file time uses 12:00.",
-            "minute": "Minute only. The file time uses zero seconds.",
+            "minute": "Seconds assumed. The filename and file time use zero seconds.",
             "second": "",
         }.get(precision, "The date precision is uncertain.")
     return ReconcileCandidate(

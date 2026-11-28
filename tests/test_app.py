@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 from datetime import datetime, timezone
@@ -1142,6 +1143,10 @@ async def test_scan_first_use_dropdown_saves_and_reads_once(tmp_path: Path) -> N
         assert backend.recognize_calls == []
         picker.highlighted = 0
         picker.action_select()
+        # OptionSelected starts the worker asynchronously after the selection.
+        async with asyncio.timeout(15):
+            while not backend.recognize_calls:
+                await pilot.pause()
         await review.workers.wait_for_complete()
         await pilot.pause()
         assert load_scan_settings().model == "gemma3:4b"

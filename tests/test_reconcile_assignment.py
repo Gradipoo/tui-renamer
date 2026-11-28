@@ -45,7 +45,7 @@ async def test_chosen_date_only_stages_for_targets(tmp_path, selection):
         if selection:
             await pilot.press("enter", "y")
             wanted = datetime(2000, 1, 2, 3, 4, 5, tzinfo=timezone.utc).timestamp()
-            assert (tmp_path / "2000-01-02-030405-b.txt").stat().st_mtime == wanted
+            assert (tmp_path / "2000-01-02-030406-b.txt").stat().st_mtime == wanted
             assert (tmp_path / "2002-01-02-030405-c.txt").stat().st_mtime == 1700000000
 
 

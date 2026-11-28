@@ -8,7 +8,7 @@ from pathlib import Path
 
 import piexif
 from PIL import Image
-from textual.widgets import Input, OptionList
+from textual.widgets import Input, OptionList, Static
 
 from conftest import wait_for_folder_load, wait_for_reconcile_load
 from tui_renamer.app import ConfirmScreen, FileTable, RenamerApp, TimezoneScreen
@@ -36,7 +36,7 @@ def test_remove_digits_preserves_generated_stamp_and_extension() -> None:
     assert preview_name("123.jp2", FileFacts(), rules) == "123.jp2"
 
 
-async def test_r_names_follow_cleanup_and_reserved_suffixes(tmp_path: Path) -> None:
+async def test_r_names_follow_cleanup_and_keep_the_allocated_second(tmp_path: Path) -> None:
     for filename in ("2010-01-02-030405-LAKE1.txt", "2010-01-02-030405-LAKE2.txt"):
         path = tmp_path / filename
         path.write_text("fixture")
@@ -48,7 +48,7 @@ async def test_r_names_follow_cleanup_and_reserved_suffixes(tmp_path: Path) -> N
         await pilot.press("down", "space", "c", "#", "t", "R")
         await wait_for_reconcile_load(app, pilot)
         assert app._cursor == 1 and app.selected == {1}
-        expected = "lake-2010-01-02-030405-01.txt"
+        expected = "lake-2010-01-02-030406.txt"
         assert "new" in [key.value for key in app.query_one(FileTable).columns]
         assert app.preview_for(1) == expected
         assert expected in app._detail_text().plain
@@ -80,6 +80,8 @@ async def test_mixed_zones_and_display_do_not_change_the_apply_instant(tmp_path:
         await pilot.press("R")
         await wait_for_reconcile_load(app, pilot)
         assert [row.offset for row in app._reconcile_rows] == ["-06:00", "+00:00", "-08:00"]
+        assert app._reconcile_zone_cell(0).plain == "Recorded -06:00"
+        assert app._reconcile_zone_cell(1).plain == "Unresolved · Assumed UTC"
         assert app._reconcile_rows[1].status == "Needs review"
         assert not likely_finished(files[1].name, app.facts_for(files[1]))
         await pilot.press("J")
@@ -103,6 +105,8 @@ async def test_mixed_zones_and_display_do_not_change_the_apply_instant(tmp_path:
         await pilot.press("enter")
         assert "Display only  2020-01-02 16:22:05 +00:00" in app._detail_text().plain
         assert app._reconcile_rows[1].change == row.change
+        assert app._reconcile_zone_cell(1).plain == "Override America/Chicago"
+        assert app._reconcile_zone_cell(2).plain == "Recorded -08:00"
         await pilot.press("space", "enter", "y")
         await wait_for_reconcile_load(app, pilot)
         updated = tmp_path / row.new_name
@@ -218,3 +222,63 @@ async def test_likely_finished_filter_uses_recorded_capture_clock(tmp_path: Path
         await wait_for_folder_load(app, pilot)
         assert {app.files[index] for index in app._visible} == {similar, unzoned}
         assert load_completed(tmp_path) == {}
+
+
+async def test_choose_minute_previews_green_assumed_seconds_and_keeps_capture(tmp_path: Path):
+    source = tmp_path / "2020-01-02-1432-photo.jpg"
+    captured = datetime(2020, 1, 2, 14, 32, 47, tzinfo=timezone.utc)
+    photo(source, captured)
+    app = RenamerApp(tmp_path)
+    app.rules.source_tz = "UTC"
+    async with app.run_test(size=(100, 40)) as pilot:
+        await wait_for_folder_load(app, pilot)
+        await pilot.press("R")
+        await wait_for_reconcile_load(app, pilot)
+        await pilot.press("C")
+        assert app.screen.choices[0].startswith("Filename")
+        assert "14:32:00" in app.screen.choices[0] and "seconds assumed" in app.screen.choices[0]
+        assert "14:32:47" in app.screen.choices[1] and "Recommended" in app.screen.choices[1]
+        target = tmp_path / "2020-01-02-143200-estimated-photo.jpg"
+        preview = str(app.screen.query_one("#choose-date-preview", Static).render())
+        assert target.name in preview and "Capture metadata excluded" in preview
+        await pilot.press("enter")
+        row = app._reconcile_rows[0]
+        assert row.change and row.change.target == target and not row.change.capture
+        cell = app._reconcile_table_rows()[0][app._column_keys().index("new")]
+        assert cell.style == "green" and "143200" in cell.plain
+        assert source.exists() and not target.exists()
+        await pilot.press("enter", "y")
+        await wait_for_reconcile_load(app, pilot)
+        assert target.exists() and read_exif(target).naive == captured.replace(tzinfo=None)
+
+
+async def test_duplicate_seconds_skip_occupied_midnight_and_keep_media_clocks(tmp_path: Path):
+    clock = datetime(2020, 1, 2, 23, 59, 59, tzinfo=timezone.utc)
+    first, second = tmp_path / "frame-a.jpg", tmp_path / "frame-b.jpg"
+    occupied = tmp_path / "2020-01-03-000000-other.jpg"
+    photo(first, clock)
+    photo(second, clock)
+    photo(occupied, clock + timedelta(seconds=1))
+    app = RenamerApp(tmp_path)
+    app.rules.source_tz = "UTC"
+    target = tmp_path / "2020-01-03-000001-frame-b.jpg"
+    async with app.run_test(size=(128, 42)) as pilot:
+        await wait_for_folder_load(app, pilot)
+        await pilot.press("G", "space", "R")
+        await wait_for_reconcile_load(app, pilot)
+        index = app.files.index(second)
+        assert app._reconcile_rows[index].new_name == target.name
+        assert app._reconcile_rows[index].hint == "Name +2s"
+        await pilot.press("C")
+        assert target.name in str(app.screen.query_one("#choose-date-preview", Static).render())
+        await pilot.press("escape", "enter")
+        assert target.name in app.screen.question
+        await pilot.press("y")
+        await wait_for_reconcile_load(app, pilot)
+        assert first.exists() and occupied.exists()
+        assert target.stat().st_mtime == clock.timestamp()
+        assert read_exif(target).naive == clock.replace(tzinfo=None)
+        assert app.preview_for(app.files.index(target)) == target.name
+        await pilot.press("u")
+        await wait_for_reconcile_load(app, pilot)
+        assert second.exists() and not target.exists()
