@@ -418,7 +418,10 @@ candidate. Use `j`/`k` or the arrow keys to preview a choice. Enter stages it fo
 highlighted file. **Restore automatic choice** appears when an override exists
 and previews what clearing the override will do.
 Use **Assign to selection** to stage one exact timestamp across several photos.
-Individual overrides take precedence. Use `I` to choose which fields change or
+With multiple files marked, **Use each file's own source** stages each
+file's own timestamp from the chosen source. The picker shows how many marked
+files have a usable date for each source. Missing or ambiguous dates stay in
+review. Individual overrides take precedence. Use `I` to choose which fields change or
 skip the file. **Needs review** rows stay out of Apply. Press `J` to move to the
 next one.
 

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.1.25
+
+- Stage each marked file's own timestamp from a chosen date source in earliest-date review.
+- Show source coverage before staging, keep individual overrides, and leave missing or ambiguous dates in review.
+
 ## 0.1.24
 
 - Open the confirmation for marked files or a range selection on the first Enter in earliest-date review.

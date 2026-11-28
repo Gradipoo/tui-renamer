@@ -126,7 +126,9 @@ from tui_renamer.reconcile import (
     reconcile_dates,
 )
 from tui_renamer.reconcile_ui import (
+    ChooseDateResult,
     ChooseReconcileDateScreen,
+    OwnDateSourceScreen,
     ReconcileResult,
     ReconcileScreen,
     format_reconcile_detail,
@@ -1210,6 +1212,7 @@ class RenamerApp(App[None]):
         ] = {}
         self._reconcile_scope: set[int] = set()
         self._reconcile_assigned: dict[Path, ReconcileCandidate] = {}
+        self._reconcile_sources: dict[Path, str] = {}
         self.date_mode = False
         self.mtime_mode = False
         self._leader = False
@@ -1428,6 +1431,13 @@ class RenamerApp(App[None]):
             self._reconcile_assigned = {
                 dest: candidate
                 for path, candidate in self._reconcile_assigned.items()
+                if (dest := moved.get(path, path)) in alive_paths
+            }
+        if self._reconcile_sources:
+            alive_paths = set(self.files)
+            self._reconcile_sources = {
+                dest: source
+                for path, source in self._reconcile_sources.items()
                 if (dest := moved.get(path, path)) in alive_paths
             }
         if moved:
@@ -4650,10 +4660,21 @@ class RenamerApp(App[None]):
         self, file: DateReviewFile, *, automatic: bool = False
     ) -> tuple[int | None, bool, bool, bool, bool]:
         override = None if automatic else self._reconcile_overrides.get(file.path)
-        candidate = override[0] if override is not None else file.dates.recommended
+        source = None if automatic else self._reconcile_sources.get(file.path)
+        if override is not None:
+            candidate = override[0]
+        elif source is not None:
+            candidate = file.dates.from_source(source)
+        else:
+            candidate = file.dates.recommended
         if candidate is not None and candidate.assigned:
             candidate = assigned_reconcile_candidate(candidate, file.zone or self.target_zone())
-        if override is None and candidate is not None and candidate.precision != "second":
+        if (
+            override is None
+            and source is None
+            and candidate is not None
+            and candidate.precision != "second"
+        ):
             candidate = None
         choice = None
         if candidate is not None:
@@ -4730,6 +4751,14 @@ class RenamerApp(App[None]):
                 self._reconcile_rows[index] = DateReviewRow(
                     "File skipped by override.", status="Skipped"
                 )
+            elif override is None and options[index][0] is None:
+                source = self._reconcile_sources.get(file.path)
+                if source is not None and file.revision is not None:
+                    self._reconcile_rows[index] = DateReviewRow(
+                        f"{file.path.name}\nNo unambiguous date from {source}. "
+                        "Choose a date or restore the automatic choice with C.",
+                        hint="C · Source unavailable",
+                    )
 
     def _reconcile_issue_count(self) -> int:
         return sum(
@@ -4808,7 +4837,9 @@ class RenamerApp(App[None]):
             key=lambda item: item.moment.timestamp(),
         )
         has_override = (
-            source.path in self._reconcile_overrides or source.path in self._reconcile_assigned
+            source.path in self._reconcile_overrides
+            or source.path in self._reconcile_assigned
+            or source.path in self._reconcile_sources
         )
         choices = [
             f"{item.label} · {item.moment:%Y-%m-%d %H:%M:%S} {format_offset(item.moment)}"
@@ -4840,8 +4871,11 @@ class RenamerApp(App[None]):
             )
             return format_reconcile_detail(self._preview_reconcile_choice(file, (index, *fields)))
 
-        def stage(result: tuple[int, bool] | None) -> None:
+        def stage(result: ChooseDateResult | None) -> None:
             if result is None:
+                return
+            if result == "own-source":
+                self._choose_reconcile_sources(selection)
                 return
             index, batch = result
             targets = selection if batch else [source.path]
@@ -4854,6 +4888,7 @@ class RenamerApp(App[None]):
                 self.set_status("The date source changed. Check the refreshed preview.")
             elif index == len(candidates):
                 self._reconcile_assigned.pop(source.path, None)
+                self._reconcile_sources.pop(source.path, None)
                 self._reconcile_overrides.pop(source.path, None)
                 self.refresh_view(keep_position=True)
                 automatic = self._reconcile_rows[self.files.index(source.path)]
@@ -4867,6 +4902,7 @@ class RenamerApp(App[None]):
             else:
                 if batch:
                     for path in targets:
+                        self._reconcile_sources.pop(path, None)
                         self._reconcile_assigned[path] = candidates[index]
                 else:
                     self._reconcile_overrides[source.path] = (candidates[index], *fields)
@@ -4885,9 +4921,39 @@ class RenamerApp(App[None]):
                     for index, item in enumerate(candidates)
                     if item.precision == "second" and not item.inferred
                 },
+                own_sources=len(selection) > 1,
             ),
             stage,
         )
+
+    def _choose_reconcile_sources(self, paths: list[Path]) -> None:
+        selected = set(paths)
+        files = [file for file in self._reconcile_files if file.path in selected]
+        labels: dict[str, int] = {}
+        for file in files:
+            for label in {item.label for item in file.dates.candidates}:
+                if file.dates.from_source(label) is not None:
+                    labels[label] = labels.get(label, 0) + 1
+        if not labels:
+            self.set_status("The marked files have no usable date sources.")
+            self._update_status()
+            return
+
+        def stage(source: str | None) -> None:
+            if source is None:
+                return
+            for file in files:
+                self._reconcile_assigned.pop(file.path, None)
+                self._reconcile_sources[file.path] = source
+            missing = len(files) - labels[source]
+            self.set_status(
+                f"Staged each file's {source} for {len(files)} marked files. "
+                f"{missing} missing or ambiguous. Individual choices kept."
+            )
+            self.refresh_view(keep_position=True)
+
+        choices = dict(sorted(labels.items(), key=lambda pair: (-pair[1], pair[0].casefold())))
+        self.push_screen(OwnDateSourceScreen(choices, len(files)), stage)
 
     def _preview_reconcile_choice(
         self,

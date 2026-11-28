@@ -52,6 +52,20 @@ class Reconciliation:
     stamp_span: tuple[int, int] | None
     reason: str = ""
 
+    def from_source(self, label: str) -> ReconcileCandidate | None:
+        """Resolve one unambiguous candidate from this file, independent of other files."""
+        matches = [
+            item
+            for item in self.candidates
+            if item.label == label
+            and not item.blocked
+            and not item.assigned
+            and not item.label.endswith(" occurrence)")
+        ]
+        if matches and len({item.moment.timestamp() for item in matches}) == 1:
+            return matches[0]
+        return None
+
     def proposed_name(self, candidate: ReconcileCandidate, *, use_prefix: bool = True) -> str:
         if not candidate.can_name:
             return self.name
