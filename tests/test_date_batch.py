@@ -9,7 +9,7 @@ from PIL import Image
 from textual.widgets import Checkbox
 
 from conftest import wait_for_folder_load, wait_for_reconcile_load
-from tui_renamer.app import RenamerApp
+from tui_renamer.app import ConfirmScreen, RenamerApp
 from tui_renamer.core import DateCandidate, FileFacts
 from tui_renamer.date_batch import (
     DateChange,
@@ -276,3 +276,64 @@ def test_neighbor_estimate_requires_capture_anchors_and_fits_filename(
     [_, reviewed, _] = add_neighbor_suggestions(files, zone)
     assert reviewed.dates.recommended is None
     assert any(item.inferred for item in reviewed.dates.candidates) is expected
+
+
+@pytest.mark.parametrize("range_select", [False, True])
+async def test_enter_reviews_selected_reconcile_files_before_writing(tmp_path, range_select):
+    ready = tmp_path / "2019-02-03-040506-ready.txt"
+    blocked = tmp_path / "2020-02-03-0405-partial.txt"
+    for path in (ready, blocked):
+        path.write_text("fixture")
+        os.utime(path, (1700000000, 1700000000))
+    app = RenamerApp(tmp_path)
+    app.rules.source_tz = "UTC"
+    async with app.run_test(size=(120, 42)) as pilot:
+        await wait_for_folder_load(app, pilot)
+        await pilot.press("R")
+        await wait_for_reconcile_load(app, pilot)
+        if range_select:
+            await pilot.press("v", "j")
+        else:
+            await pilot.press("space", "j", "space")
+        await pilot.press("enter")
+        assert isinstance(app.screen, ConfirmScreen)
+        assert app.screen.can_apply
+        assert "Apply earliest dates to 1 of 2 files?" in app.screen.question
+        assert f"{ready.name} · Mtime" in app.screen.question
+        assert f"{blocked.name} · C · Missing seconds" in app.screen.question
+        assert ready.stat().st_mtime == 1700000000
+        assert blocked.stat().st_mtime == 1700000000
+
+        await pilot.press("n")
+        assert app.selected == {0, 1}
+        assert ready.stat().st_mtime == 1700000000
+        assert not app.journal.batches
+        await pilot.press("enter", "y")
+        await wait_for_reconcile_load(app, pilot)
+        assert (
+            ready.stat().st_mtime == datetime(2019, 2, 3, 4, 5, 6, tzinfo=timezone.utc).timestamp()
+        )
+        assert blocked.stat().st_mtime == 1700000000
+        assert app.selected == {0, 1}
+
+
+async def test_enter_explains_why_space_selection_is_not_ready(tmp_path):
+    path = tmp_path / "2020-02-03-0405-partial.txt"
+    path.write_text("fixture")
+    os.utime(path, (1700000000, 1700000000))
+    app = RenamerApp(tmp_path)
+    app.rules.source_tz = "UTC"
+    async with app.run_test(size=(120, 42)) as pilot:
+        await wait_for_folder_load(app, pilot)
+        await pilot.press("R")
+        await wait_for_reconcile_load(app, pilot)
+        await pilot.press("space", "enter")
+        assert isinstance(app.screen, ConfirmScreen)
+        assert not app.screen.can_apply
+        assert f"{path.name} · C · Missing seconds" in app.screen.question
+        await pilot.press("y")
+        assert isinstance(app.screen, ConfirmScreen)
+        assert not app.journal.batches
+        await pilot.press("escape")
+        assert app.selected == {0}
+        assert path.stat().st_mtime == 1700000000

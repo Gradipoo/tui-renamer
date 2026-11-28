@@ -438,8 +438,11 @@ numbers on either side and thirty minutes apart. Estimates can set file times
 and appear in filenames with `-estimated`. Capture metadata requires a reliable
 source.
 
-Enter reviews the selected files or the whole folder if nothing is selected.
-The confirmation lists proposed filenames, changes by field, and hidden targets.
+Space marks files for the batch. Enter opens the review for the selected files
+or the whole folder if nothing is selected. The confirmation lists proposed
+filenames, change counts by field, hidden targets, and files that still need
+review. Press Yes to write. If the marked files have no ready changes, the
+review explains why and keeps the selection.
 Reconcile renames require filesystem hard-link support.
 
 Apply and Refresh preserve the current mode, list position, filters, sort,
