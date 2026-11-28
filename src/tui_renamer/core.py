@@ -104,6 +104,7 @@ class RenameRules:
     use_prefix: bool = True
     strip_original_name: bool = False
     strip_to_text: bool = False
+    remove_digits: bool = False
     remove_caps: bool = False
     remove_special: bool = False
     replace_spaces: bool = False
@@ -153,6 +154,9 @@ class FileFacts:
     has_exif: bool = False
     has_offset: bool = False
     has_gps: bool = False
+    capture_wall: datetime | None = None
+    capture_offset: tzinfo | None = None
+    capture_label: str = ""
 
 
 @dataclass(frozen=True)
@@ -199,6 +203,7 @@ def reset_name_rules(rules: RenameRules) -> None:
     rules.use_prefix = True
     rules.strip_original_name = False
     rules.strip_to_text = False
+    rules.remove_digits = False
     rules.remove_caps = False
     rules.remove_special = False
     rules.replace_spaces = False
@@ -221,6 +226,8 @@ def active_steps(rules: RenameRules) -> list[Step]:
         steps.append(Step("x", "Strip", "red"))
     elif rules.strip_to_text:
         steps.append(Step("y", "Text", "yellow"))
+    if rules.remove_digits:
+        steps.append(Step("#", "Remove digits", "green"))
     if rules.remove_caps:
         steps.append(Step("c", "lower", "green"))
     if rules.remove_special:
@@ -374,6 +381,7 @@ def preview_base(
     *,
     stem: str | None = None,
     sibling_stems: Iterable[str] | None = None,
+    reviewed_stamp: str | None = None,
 ) -> tuple[str, str]:
     """Stem and extension for the new name. Stem may be empty."""
     orig_base, ext = os.path.splitext(filename)
@@ -387,24 +395,16 @@ def preview_base(
         core = re.sub(r"[^a-zA-Z\s]", "", orig_base)
     else:
         core = orig_base
-    core = clean_filename(strip_existing_timestamps(core), rules)
+    core = strip_existing_timestamps(core)
+    if rules.remove_digits:
+        core = re.sub(r"\d", "", core)
+    core = clean_filename(core, rules)
     time_prefix = ""
     time_suffix = ""
-    if rules.use_prefix:
-        if rules.add_datetime:
-            time_prefix += f"{rules.datetime_stamp}-"
-        if rules.add_modtime and facts.modtime_text:
-            time_prefix += f"{facts.modtime_text}-"
-        if rules.add_origtime and facts.origtime_text:
-            time_prefix += f"{facts.origtime_text}-"
-    else:
-        if rules.add_datetime:
-            time_suffix += f"-{rules.datetime_stamp}"
-        if rules.add_modtime and facts.modtime_text:
-            time_suffix += f"-{facts.modtime_text}"
-        if rules.add_origtime and facts.origtime_text:
-            time_suffix += f"-{facts.origtime_text}"
-    if rules.use_earliest:
+    if reviewed_stamp is not None:
+        time_prefix = f"{reviewed_stamp}-" if rules.use_prefix else ""
+        time_suffix = "" if rules.use_prefix else f"-{reviewed_stamp}"
+    elif rules.use_earliest:
         candidate = earliest_date(facts)
         stamp = (
             filename_clock_text(candidate.instant.astimezone(resolve_tz(rules.source_tz)))
@@ -413,6 +413,20 @@ def preview_base(
         )
         time_prefix = f"{stamp}-" if stamp and rules.use_prefix else ""
         time_suffix = f"-{stamp}" if stamp and not rules.use_prefix else ""
+    else:
+        stamps = [
+            stamp
+            for enabled, stamp in (
+                (rules.add_datetime, rules.datetime_stamp),
+                (rules.add_modtime, facts.modtime_text),
+                (rules.add_origtime, facts.origtime_text),
+            )
+            if enabled and stamp
+        ]
+        if stamps and rules.use_prefix:
+            time_prefix = "-".join(stamps) + "-"
+        elif stamps:
+            time_suffix = "-" + "-".join(stamps)
     geo_part = f"{facts.geodata}-" if rules.add_geodata and facts.geodata else ""
     new_base = re.sub(r"--+", "-", f"{time_prefix}{geo_part}{core}{time_suffix}").strip("-_")
     return new_base, ext
@@ -784,8 +798,8 @@ def filter_timezones(names: list[str], query: str) -> list[str]:
     return matches
 
 
-def format_tz_display(name: str, now: datetime) -> str:
-    """Label used in the timezone picker, including the current UTC offset."""
+def format_tz_display(name: str, now: datetime, *, wall_time: bool = False) -> str:
+    """Timezone picker label, using the offset for the supplied date."""
     if name == "Local System":
         try:
             offset = now.astimezone().strftime("UTC%z")
@@ -798,7 +812,8 @@ def format_tz_display(name: str, now: datetime) -> str:
         return "UTC (UTC+00:00)"
     try:
         zone = resolve_tz(name)
-        offset = now.astimezone(zone).strftime("UTC%z")
+        moment = now.replace(tzinfo=zone) if wall_time else now.astimezone(zone)
+        offset = moment.strftime("UTC%z")
         if len(offset) >= 5:
             return f"{name} ({offset[:6]}:{offset[6:]})"
     except Exception:
@@ -1056,6 +1071,9 @@ def load_facts(
         if capture_letter == "E":
             facts.has_exif = True
             facts.has_offset = bool(exif_offset_text)
+        facts.capture_wall = exif_naive
+        facts.capture_offset = exif_offset
+        facts.capture_label = label
         facts.candidates.append(
             DateCandidate(label, _show(exif_utc, zone), instant=exif_utc, capture=True)
         )

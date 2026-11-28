@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.1.21
+
+- Show proposed filenames and collision suffixes directly in earliest-date review. Apply the active filename cleanup rules.
+- Preview dates with a keyboard-first picker. Stage a date for one photo or explicitly assign it to the selection.
+- Interpret unzoned clocks per photo or group, show recorded offsets, and review daylight-saving ambiguities.
+- Filter completed and likely finished photos, remember completed work across restarts, and apply to visible files.
+- Remove digits from original filename text while keeping generated timestamps and suffixes.
+
 ## 0.1.20
 
 - Suggest estimated times from nearby numbered photos in earliest-date review.

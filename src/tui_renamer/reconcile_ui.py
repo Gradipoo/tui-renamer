@@ -205,56 +205,81 @@ class ReconcileScreen(ModalScreen[ReconcileResult | None]):
                 self.dismiss(self._result())
 
 
-class ChooseReconcileDateScreen(ModalScreen[int | None]):
-    """Choose an exact timestamp to stage for the current target files."""
+class ChooseReconcileDateScreen(ModalScreen[tuple[int, bool] | None]):
+    """Review a date for one photo, with an explicit action for a batch."""
 
     BINDINGS = [Binding("escape", "dismiss(None)", show=False)]
     DEFAULT_CSS = """
     ChooseReconcileDateScreen { align: center middle; }
     ChooseReconcileDateScreen #choose-date-dialog {
-        width: 76; max-width: 98%; height: auto; max-height: 95%;
+        width: 86; max-width: 98%; height: auto; max-height: 95%;
         border: solid $primary; background: $surface; padding: 1 2;
     }
+    ChooseReconcileDateScreen OptionList { height: auto; max-height: 10; }
+    ChooseReconcileDateScreen VerticalScroll { height: auto; max-height: 12; }
     ChooseReconcileDateScreen Horizontal { height: auto; }
     """
 
-    def __init__(self, source: str, zone: str, count: int, choices: list[str]) -> None:
+    def __init__(
+        self,
+        source: str,
+        count: int,
+        choices: list[str],
+        initial: int,
+        describe: Callable[[int], Text],
+        *,
+        recommended: bool,
+    ) -> None:
         super().__init__()
         self.source = source
-        self.zone = zone
         self.count = count
         self.choices = choices
+        self.initial = initial
+        self.describe = describe
+        self.recommended = recommended
 
     def compose(self) -> ComposeResult:
         with Vertical(id="choose-date-dialog"):
-            yield Static("Choose a date to assign", markup=False)
+            yield Static(f"Choose date · {self.source}", markup=False)
             yield Static(
-                f"Source file: {self.source}\nTimezone: {self.zone}\n"
-                f"Stage for {self.count} files. Individual overrides take precedence.",
+                "Recommended date highlighted. ↑/↓ to preview, Enter to stage."
+                if self.recommended
+                else "Choose a source explicitly. ↑/↓ to preview, Enter to stage.",
                 markup=False,
             )
-            yield Select(
-                [(label, index) for index, label in enumerate(self.choices)]
-                + [("Use automatic dates", len(self.choices))],
-                prompt="Choose a date",
-                id="choose-date-source",
+            yield OptionList(
+                *self.choices, "Use automatic dates", id="choose-date-source", markup=False
             )
+            with VerticalScroll():
+                yield Static(id="choose-date-preview", markup=False)
             with Horizontal():
-                yield Button("Stage", id="choose-date-stage", variant="primary", disabled=True)
+                yield Button("Stage for this file", id="choose-date-stage", variant="primary")
+                if self.count > 1:
+                    yield Button(f"Assign to selection ({self.count})", id="choose-date-batch")
                 yield Button("Cancel", id="choose-date-cancel")
 
     def on_mount(self) -> None:
-        self.query_one("#choose-date-source", Select).focus()
+        choices = self.query_one("#choose-date-source", OptionList)
+        choices.highlighted = self.initial
+        choices.focus()
+        self.show_preview(self.initial)
 
-    @on(Select.Changed, "#choose-date-source")
-    def selection_changed(self, event: Select.Changed) -> None:
-        self.query_one("#choose-date-stage", Button).disabled = not isinstance(event.value, int)
+    def show_preview(self, index: int) -> None:
+        self.query_one("#choose-date-preview", Static).update(self.describe(index))
+
+    @on(OptionList.OptionHighlighted)
+    def highlighted(self, event: OptionList.OptionHighlighted) -> None:
+        self.show_preview(event.option_index)
+
+    @on(OptionList.OptionSelected)
+    def selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss((event.option_index, False))
 
     @on(Button.Pressed)
     def answer(self, event: Button.Pressed) -> None:
         if event.button.id == "choose-date-cancel":
             self.dismiss(None)
-        elif event.button.id == "choose-date-stage":
-            choice = self.query_one("#choose-date-source", Select).value
-            if isinstance(choice, int):
-                self.dismiss(choice)
+            return
+        choice = self.query_one("#choose-date-source", OptionList).highlighted
+        if choice is not None:
+            self.dismiss((choice, event.button.id == "choose-date-batch"))

@@ -64,8 +64,12 @@ def _clock_warning(wall: datetime, zone: tzinfo) -> str:
     return ""
 
 
-def _candidate(label: str, moment: datetime, precision: str, capture: bool) -> ReconcileCandidate:
-    warning = _clock_warning(moment.replace(tzinfo=None, microsecond=0), moment.tzinfo)
+def _candidate(
+    label: str, moment: datetime, precision: str, capture: bool, *, known: bool = False
+) -> ReconcileCandidate:
+    warning = (
+        "" if known else _clock_warning(moment.replace(tzinfo=None, microsecond=0), moment.tzinfo)
+    )
     blocked = bool(warning) or precision not in {"date", "minute", "second"}
     if not warning:
         warning = {
@@ -120,7 +124,9 @@ def _recommended(
     return None
 
 
-def reconcile_dates(name: str, facts: FileFacts, zone: tzinfo) -> Reconciliation:
+def reconcile_dates(
+    name: str, facts: FileFacts, zone: tzinfo, *, per_file_zone: bool = False
+) -> Reconciliation:
     """Compare the actual filename's date to the earliest eligible file fact."""
     wall, precision, span = filename_date_match(name)
     filename = None
@@ -147,24 +153,54 @@ def reconcile_dates(name: str, facts: FileFacts, zone: tzinfo) -> Reconciliation
     ]
     if source is not None and source not in alternatives:
         alternatives.append(source)
-    options = {
-        fact: _candidate(
-            earliest_source(fact), fact.instant.astimezone(zone), fact.precision, fact.capture
+    options = {}
+    folds = []
+    for fact in alternatives:
+        moment = fact.instant.astimezone(zone)
+        known = False
+        if per_file_zone:
+            raw_capture = fact.label == facts.capture_label and facts.capture_wall is not None
+            if raw_capture:
+                moment = facts.capture_wall.replace(tzinfo=facts.capture_offset or zone)
+            known = not raw_capture or facts.capture_offset is not None
+        option = _candidate(
+            earliest_source(fact), moment, fact.precision, fact.capture, known=known
         )
-        for fact in alternatives
-    }
+        options[fact] = option
+        if per_file_zone:
+            folds.extend(_fold_options(option, capture=fact.capture))
+    if per_file_zone and filename is not None:
+        folds.extend(_fold_options(filename, capture=not filename.inferred))
     earliest = options.get(source)
+    if per_file_zone and options:
+        earliest = min(options.values(), key=lambda item: item.moment.timestamp())
     recommended = _recommended(filename, earliest)
-    candidates = dict.fromkeys((recommended, filename, earliest, *options.values()))
+    candidates = dict.fromkeys((recommended, filename, earliest, *options.values(), *folds))
     candidates.pop(None, None)
     return Reconciliation(name, filename, earliest, recommended, tuple(candidates), span)
+
+
+def _fold_options(candidate: ReconcileCandidate, *, capture: bool) -> list[ReconcileCandidate]:
+    if not candidate.blocked or "occurs twice" not in candidate.warning:
+        return []
+    return [
+        replace(
+            candidate,
+            label=f"{candidate.label} ({label} occurrence)",
+            moment=candidate.moment.replace(fold=fold),
+            warning="Ambiguous local time. Confirm this offset.",
+            capture=capture and candidate.precision == "second",
+            blocked=False,
+        )
+        for fold, label in enumerate(("first", "second"))
+    ]
 
 
 def assigned_reconcile_candidate(candidate: ReconcileCandidate, zone: tzinfo) -> ReconcileCandidate:
     """Keep the selected instant and recheck its clock in the current display zone."""
     label = candidate.label if candidate.assigned else f"Chosen · {candidate.label}"
     chosen = _candidate(
-        label, candidate.moment.astimezone(zone), candidate.precision, candidate.capture
+        label, candidate.moment.astimezone(zone), candidate.precision, candidate.capture, known=True
     )
     return replace(
         chosen,

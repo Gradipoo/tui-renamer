@@ -132,6 +132,14 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         "strip_to_text",
     ),
     _spec(
+        "Filename cleanup",
+        "#",
+        "Remove digits",
+        "Remove digits from the original name",
+        "toggle:remove_digits",
+        "remove_digits",
+    ),
+    _spec(
         "Filename cleanup", "c", "lower", "Lowercase the name", "toggle:remove_caps", "remove_caps"
     ),
     _spec(
@@ -165,6 +173,23 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     _spec("Staged edits and selection", "L", "Lock all", "Lock selected files", "lock_selected"),
     _spec("Staged edits and selection", "U", "Unlock", "Unlock all", "unlock_all"),
     _spec("Batch actions", "enter", "Apply", "Apply the current mode", "apply"),
+    _spec(
+        "Batch actions",
+        "",
+        "Apply to visible files",
+        "Review changes to the shown files",
+        "apply_visible",
+    ),
+    _spec(
+        "View and session",
+        "ctrl+r",
+        "Mark or reopen review",
+        "Remember the highlighted file's review status",
+        "mark_reviewed",
+    ),
+    _spec(
+        "View and session", "ctrl+shift+f", "Show all", "Clear the file filters", "show_all_files"
+    ),
     _spec("Apply mode", "D", "Filename date", "Set dates from filenames", "date_mode", "date_mode"),
     _spec(
         "Apply mode",
@@ -178,7 +203,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         "Apply mode",
         "C",
         "Choose date",
-        "Stage one date for selected files or the highlighted file",
+        "Stage a date for this file or explicitly assign it to the selection",
         "choose_reconcile_date",
     ),
     _spec(
@@ -187,6 +212,21 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         "Edit earliest-date override",
         "Choose a source or fields for the highlighted file",
         "edit_reconcile",
+    ),
+    _spec(
+        "Apply mode",
+        "J",
+        "Next needs review",
+        "Jump to the next date review",
+        "next_reconcile_issue",
+    ),
+    _spec("Apply mode", "Z", "Photo timezone", "Interpret unzoned photo dates", "photo_timezone"),
+    _spec(
+        "Apply mode",
+        "ctrl+t",
+        "Display timezone",
+        "Display times in another timezone",
+        "display_timezone",
     ),
     _spec(
         "Write after confirmation",
@@ -233,7 +273,15 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     _spec("Actions", "q", "Quit", "Quit", "quit"),
 )
 
-FILE_ACTIONS = {
+RECONCILE_ACTIONS = {
+    "edit_reconcile",
+    "choose_reconcile_date",
+    "next_reconcile_issue",
+    "photo_timezone",
+    "display_timezone",
+}
+
+FILE_ACTIONS = RECONCILE_ACTIONS | {
     "apply",
     "insert",
     "discard_manual_name",
@@ -241,8 +289,8 @@ FILE_ACTIONS = {
     "lock_selected",
     "date_mode",
     "mtime_mode",
-    "edit_reconcile",
-    "choose_reconcile_date",
+    "mark_reviewed",
+    "apply_visible",
     "write_timezone",
     "write_geodata",
     "scan_review",
@@ -264,14 +312,15 @@ class CommandContext:
 def dim_reason(spec: CommandSpec, ctx: CommandContext) -> str:
     """Why a command cannot run, or an empty string when it can."""
     run = spec.run
-    if run in {"edit_reconcile", "choose_reconcile_date"} and not ctx.reconcile_mode:
+    if run in RECONCILE_ACTIONS and not ctx.reconcile_mode:
         return "earliest date mode required"
-    if run in {"apply", "edit_reconcile", "choose_reconcile_date"} and ctx.reconcile_loading:
+    if run in (RECONCILE_ACTIONS | {"apply", "apply_visible"}) and ctx.reconcile_loading:
         return "dates are loading"
-    if run in {"lock", "lock_selected", "insert"} and (
-        ctx.date_mode or ctx.mtime_mode or ctx.reconcile_mode
-    ):
-        return "mode clash"
+    if run in {"lock", "lock_selected", "insert"}:
+        if ctx.date_mode or ctx.mtime_mode:
+            return "mode clash"
+        if ctx.reconcile_loading:
+            return "dates are loading"
     if run == "date_mode" and ctx.mtime_mode:
         return "mode clash"
     if run == "mtime_mode" and ctx.date_mode:
