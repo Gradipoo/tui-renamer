@@ -95,3 +95,8 @@ None.
 - An explicitly selected filename minute can produce a stamp with `:00` and
   `-estimated`. Keep the marker when renaming without reliable capture evidence
   so a later filename-date write cannot turn the assumed clock into capture EXIF.
+
+- In earliest-date review, a bulk source choice resolves per file from the
+  current snapshot each time the plan is rebuilt. Keep missing and ambiguous
+  sources out of Apply. An individual override takes precedence, and rename
+  reloads remap the source choice to the new path.

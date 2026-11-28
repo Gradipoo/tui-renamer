@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+from typing import Literal
 
 from rich.text import Text
 from textual import on
@@ -205,7 +206,68 @@ class ReconcileScreen(ModalScreen[ReconcileResult | None]):
                 self.dismiss(self._result())
 
 
-class ChooseReconcileDateScreen(ModalScreen[tuple[int, bool] | None]):
+ChooseDateResult = tuple[int, bool] | Literal["own-source"]
+
+
+class OwnDateSourceScreen(ModalScreen[str | None]):
+    """Choose a date source to resolve independently for each marked file."""
+
+    BINDINGS = [
+        Binding("escape", "dismiss(None)", show=False),
+        Binding("j", "next_source", show=False),
+        Binding("k", "previous_source", show=False),
+    ]
+    DEFAULT_CSS = """
+    OwnDateSourceScreen { align: center middle; }
+    OwnDateSourceScreen #own-date-dialog {
+        width: 76; max-width: 98%; height: auto; max-height: 90%;
+        border: solid $primary; background: $surface; padding: 1 2;
+    }
+    OwnDateSourceScreen OptionList { height: auto; max-height: 12; }
+    """
+
+    def __init__(self, sources: dict[str, int], count: int) -> None:
+        super().__init__()
+        self.sources = sources
+        self.count = count
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="own-date-dialog"):
+            yield Static(f"Use each file's own source · {self.count} marked", markup=False)
+            yield Static(
+                "Choose a source to stage. Missing or ambiguous dates stay in review. "
+                "Individual choices take precedence.",
+                markup=False,
+            )
+            yield OptionList(
+                *(
+                    f"{label} · {count}/{self.count} have a date"
+                    for label, count in self.sources.items()
+                ),
+                id="own-date-list",
+                markup=False,
+            )
+            yield Button("Cancel", id="own-date-cancel")
+
+    def on_mount(self) -> None:
+        self.query_one(OptionList).focus()
+
+    def action_next_source(self) -> None:
+        self.query_one(OptionList).action_cursor_down()
+
+    def action_previous_source(self) -> None:
+        self.query_one(OptionList).action_cursor_up()
+
+    @on(OptionList.OptionSelected)
+    def selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(list(self.sources)[event.option_index])
+
+    @on(Button.Pressed, "#own-date-cancel")
+    def cancel(self) -> None:
+        self.dismiss(None)
+
+
+class ChooseReconcileDateScreen(ModalScreen[ChooseDateResult | None]):
     """Review a date for one photo, with an explicit action for a batch."""
 
     BINDINGS = [
@@ -233,6 +295,7 @@ class ChooseReconcileDateScreen(ModalScreen[tuple[int, bool] | None]):
         *,
         hint: str,
         batch_choices: set[int],
+        own_sources: bool = False,
     ) -> None:
         super().__init__()
         self.source = source
@@ -241,6 +304,7 @@ class ChooseReconcileDateScreen(ModalScreen[tuple[int, bool] | None]):
         self.describe = describe
         self.hint = hint
         self.batch_choices = batch_choices
+        self.own_sources = own_sources
 
     def compose(self) -> ComposeResult:
         with Vertical(id="choose-date-dialog"):
@@ -260,6 +324,9 @@ class ChooseReconcileDateScreen(ModalScreen[tuple[int, bool] | None]):
                     yield Button("Stage for this file", id="choose-date-stage", variant="primary")
                 if self.count > 1 and self.batch_choices:
                     yield Button(f"Assign to selection ({self.count})", id="choose-date-batch")
+            with Horizontal():
+                if self.own_sources:
+                    yield Button("Use each file's own source", id="choose-date-own-source")
                 yield Button("Cancel", id="choose-date-cancel")
 
     def on_mount(self) -> None:
@@ -294,6 +361,9 @@ class ChooseReconcileDateScreen(ModalScreen[tuple[int, bool] | None]):
     def answer(self, event: Button.Pressed) -> None:
         if event.button.id == "choose-date-cancel":
             self.dismiss(None)
+            return
+        if event.button.id == "choose-date-own-source":
+            self.dismiss("own-source")
             return
         choice = self.query_one("#choose-date-source", OptionList).highlighted
         if choice is not None:
