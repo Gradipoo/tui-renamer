@@ -65,8 +65,10 @@ None.
   their undo use an exclusive hard link followed by unlink to avoid replacing an
   occupied destination. An unsupported filesystem fails that rename before
   writing timestamps for the file.
-  A complete earliest timestamp within a partial filename date or minute supplies
-  its missing precision; a later conflicting date requires review.
+  For a partial filename, compare all recorded capture candidates before using
+  file times. A matching capture can supply missing seconds. A near-minute match
+  requires two corroborating capture sources. Conflicting capture times stay in
+  review, and neighbor estimates must fit the filename's known day or minute.
 
 - The earliest-date preview has its own cancellable metadata worker. Wait for
   `wait_for_reconcile_load` in headless tests before reading planned changes.

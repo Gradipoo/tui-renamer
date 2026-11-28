@@ -125,12 +125,13 @@ async def test_c_offers_both_dst_offsets_and_enter_stages_one_photo(tmp_path: Pa
         assert app._reconcile_rows[0].status == "Needs review"
         await pilot.press("C")
         options = app.screen.query_one("#choose-date-source", OptionList)
-        assert options.highlighted == options.option_count - 1
+        assert options.highlighted == 0
+        assert "Restore automatic choice" not in app.screen.choices
         first = next(
             index for index, label in enumerate(app.screen.choices) if "first occurrence" in label
         )
         options.highlighted = first
-        await pilot.press("down", "enter")
+        await pilot.press("j", "enter")
         assert app.selected == {0, 1}
         assert set(app._reconcile_overrides) == {app.files[0]}
         assert app._reconcile_rows[0].offset == "-06:00"

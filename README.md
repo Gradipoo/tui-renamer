@@ -399,12 +399,18 @@ timestamp once. **Remove digits** affects the original filename text and leaves
 generated date stamps, collision suffixes, and the extension intact. An empty
 name keeps the original unless another rule supplies a usable stem.
 
-When a filename contains only a date or a minute, a complete timestamp within
-that period can supply the missing precision. A later conflicting date requires
-review. Partial dates can set file times after an explicit choice.
+When a filename contains only a date or minute, a matching recorded capture time
+can supply the missing precision, even if a filesystem timestamp is earlier.
+Capture clocks that differ by more than 15 seconds require review. An exact time
+outside the filename's minute can be staged automatically when two recorded
+sources agree within 15 seconds and both fall within 15 seconds of that minute.
+Partial dates can set file times after an explicit choice.
 
-`C` opens the date options with a recommended source highlighted when available.
-Up and Down update the preview. Enter stages the choice for the highlighted file.
+The **State / action** column shows why a row needs review and which key to use.
+`C` opens at the first date option, with the recommendation or available estimate
+first. Use `j`/`k` or the arrow keys to preview a choice. Enter stages it for the
+highlighted file. **Restore automatic choice** appears when an override exists
+and previews what clearing the override will do.
 Use **Assign to selection** to stage one exact timestamp across several photos.
 Individual overrides take precedence. Use `I` to choose which fields change or
 skip the file. **Needs review** rows stay out of Apply. Press `J` to move to the

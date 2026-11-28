@@ -93,12 +93,12 @@ from tui_renamer.date_batch import (
     DateChange,
     DateReviewFile,
     DateReviewRow,
+    add_neighbor_suggestions,
     apply_date_changes,
     birth_supported,
     file_revision,
     photo_sequence,
     review_date_changes,
-    suggest_neighbor_date,
 )
 from tui_renamer.extras import InstallOffer, distro_family, install_offers
 from tui_renamer.folder_load import FolderSnapshot, load_folder
@@ -2118,9 +2118,9 @@ class RenamerApp(App[None]):
     def _desired_flex(self) -> tuple[int, int]:
         if self.reconcile_mode:
             if self._table_viewport() >= 128:
-                width = self._flex_width(81, 8, 2)
+                width = self._flex_width(92, 8, 2)
             else:
-                width = self._flex_width(16, 4, 2)
+                width = self._flex_width(27, 4, 2)
             return width, width
         if self.date_mode:
             return self._flex_width(63, 8, 1), 19
@@ -2538,7 +2538,10 @@ class RenamerApp(App[None]):
         if self.reconcile_mode:
             row = self._reconcile_rows[self._cursor]
             status_style = "yellow" if row.status == "Needs review" else "bold"
-            result = Text.assemble((row.status, status_style), "\n", format_reconcile_detail(row))
+            result = Text.assemble((row.status, status_style), "\n")
+            if row.hint:
+                result.append(row.hint + "\n", style=status_style)
+            result.append_text(format_reconcile_detail(row))
             if row.moment and self._display_zone:
                 displayed = row.moment.astimezone(resolve_tz(self._display_zone))
                 result.append(
@@ -4375,7 +4378,9 @@ class RenamerApp(App[None]):
         self._reconcile_loading = False
         self._reconcile_previous_modes = None
         self._suggested_offsets = self._nearby_offsets(event.files)
-        self._reconcile_files = [self._flag_offset_disagreement(file) for file in event.files]
+        self._reconcile_files = add_neighbor_suggestions(
+            [self._flag_offset_disagreement(file) for file in event.files], self.target_zone()
+        )
         self._reconcile_cached_rules = self._reconcile_read_rules()[:3]
         self._reconcile_previous_facts.clear()
         for file in event.files:
@@ -4627,8 +4632,10 @@ class RenamerApp(App[None]):
         )
         return replace(file, dates=dates)
 
-    def _reconcile_options(self, file: DateReviewFile) -> tuple[int | None, bool, bool, bool, bool]:
-        override = self._reconcile_overrides.get(file.path)
+    def _reconcile_options(
+        self, file: DateReviewFile, *, automatic: bool = False
+    ) -> tuple[int | None, bool, bool, bool, bool]:
+        override = None if automatic else self._reconcile_overrides.get(file.path)
         candidate = override[0] if override is not None else file.dates.recommended
         if candidate is not None and candidate.assigned:
             candidate = assigned_reconcile_candidate(candidate, file.zone or self.target_zone())
@@ -4656,6 +4663,7 @@ class RenamerApp(App[None]):
         options: list[tuple[int | None, bool, bool, bool, bool]],
         *,
         reserved_names: Iterable[str] = (),
+        automatic: Path | None = None,
     ) -> list[DateReviewRow]:
         indexes = {path: index for index, path in enumerate(self.files)}
         stems = self._collision_index()
@@ -4675,6 +4683,8 @@ class RenamerApp(App[None]):
             )
 
         confirmed_zones = set(self._reconcile_overrides) | set(self._reconcile_assigned)
+        if automatic is not None:
+            confirmed_zones.discard(automatic)
         return review_date_changes(
             files,
             options,
@@ -4711,7 +4721,7 @@ class RenamerApp(App[None]):
             ("Sel", "mark", 3),
             ("File", "name", self._name_width),
             ("New", "new", self._new_width),
-            ("State", "status", 13),
+            ("State / action", "status", 24),
             ("Target date", "date", 19),
             ("Zone", "zone", 7),
             ("Source", "source", 15),
@@ -4729,7 +4739,9 @@ class RenamerApp(App[None]):
                     self._new_width,
                     "green" if row.new_name and row.new_name != path.name else "dim",
                 ),
-                Text(row.status, style="yellow" if row.status == "Needs review" else ""),
+                Text(
+                    row.hint or row.status, style="yellow" if row.status == "Needs review" else ""
+                ),
                 row.moment.astimezone(resolve_tz(self._display_zone)).strftime("%Y-%m-%d %H:%M:%S")
                 if row.moment and self._display_zone
                 else row.date[:19],
@@ -4753,33 +4765,47 @@ class RenamerApp(App[None]):
         ):
             return
         source = self._reconcile_date_options()
+        original = self._reconcile_files[self._cursor]
         selection = [self.files[index] for index in sorted(self.selected)]
-        candidates = [item for item in source.dates.candidates if not item.blocked]
+        candidates = sorted(
+            (item for item in source.dates.candidates if not item.blocked),
+            key=lambda item: (
+                item != source.dates.recommended or item.precision != "second",
+                not item.inferred,
+                item.precision != "second",
+                not item.recorded_capture,
+                not item.capture,
+                item.moment.timestamp(),
+            ),
+        )
+        has_override = (
+            source.path in self._reconcile_overrides or source.path in self._reconcile_assigned
+        )
         choices = [
             f"{item.label} · {item.moment:%Y-%m-%d %H:%M:%S} {format_offset(item.moment)}"
-            + (f" · {item.warning}" if item.warning else "")
             for item in candidates
         ]
-        current, *fields = self._reconcile_options(source)
-        current_candidate = (
-            source.dates.candidates[current] if current is not None else source.dates.recommended
-        )
-        if (
-            fields[-1]
-            and source.embedded
-            and source.path not in self._reconcile_overrides
-            and current_candidate is not None
-            and not current_candidate.capture
-        ):
-            evidence = [item for item in candidates if item.capture and not item.inferred]
-            if len({item.moment.timestamp() for item in evidence}) == 1:
-                current_candidate = evidence[0]
-        recommended = current_candidate in candidates
-        initial = candidates.index(current_candidate) if recommended else len(candidates)
+        if has_override:
+            choices.append("Restore automatic choice")
+        _, *fields = self._reconcile_options(source)
+        row = self._reconcile_rows[self._cursor]
+        hint = row.hint or source.dates.reason
+        if not hint:
+            hint = (
+                "Recommended date first." if source.dates.recommended else "Choose a date source."
+            )
 
         def describe(index: int) -> Text:
             if index == len(candidates):
-                return Text("Restore automatic date and field choices for the target.")
+                preview = self._preview_reconcile_choice(
+                    original, self._reconcile_options(original, automatic=True), automatic=True
+                )
+                return Text.assemble(
+                    "Automatic result · ",
+                    preview.hint or preview.status,
+                    "\n",
+                    format_reconcile_detail(preview),
+                )
             file = replace(
                 source, dates=replace(source.dates, candidates=tuple(candidates)), timezone_issue=""
             )
@@ -4798,13 +4824,17 @@ class RenamerApp(App[None]):
                 self._invalidate_reconcile_load()
                 self.set_status("The date source changed. Check the refreshed preview.")
             elif index == len(candidates):
-                for path in targets:
-                    self._reconcile_assigned.pop(path, None)
-                    if not batch:
-                        self._reconcile_overrides.pop(path, None)
-                self.set_status("Automatic dates restored for the chosen files.")
-            elif batch and candidates[index].precision != "second":
-                self.set_status("Choose a date with seconds to assign it to the selection.")
+                self._reconcile_assigned.pop(source.path, None)
+                self._reconcile_overrides.pop(source.path, None)
+                self.refresh_view(keep_position=True)
+                automatic = self._reconcile_rows[self.files.index(source.path)]
+                self.set_status(
+                    f"Automatic choice · {automatic.hint or automatic.date or automatic.status}"
+                )
+                self._update_status()
+                return
+            elif batch and (candidates[index].precision != "second" or candidates[index].inferred):
+                self.set_status("Choose a complete recorded date to assign it to the selection.")
             else:
                 if batch:
                     for path in targets:
@@ -4819,9 +4849,13 @@ class RenamerApp(App[None]):
                 source.path.name,
                 len(selection),
                 choices,
-                initial,
                 describe,
-                recommended=recommended,
+                hint=hint,
+                batch_choices={
+                    index
+                    for index, item in enumerate(candidates)
+                    if item.precision == "second" and not item.inferred
+                },
             ),
             stage,
         )
@@ -4830,25 +4864,21 @@ class RenamerApp(App[None]):
         self,
         file: DateReviewFile,
         choice: tuple[int | None, bool, bool, bool, bool],
+        *,
+        automatic: bool = False,
     ) -> DateReviewRow:
         # Only earlier rows can have claimed a different name before this one.
         reserved = [path.name for path in self.files]
         reserved.extend(
             row.new_name for row in self._reconcile_rows[: self._cursor] if row.new_name
         )
-        (row,) = self._review_reconcile([file], [choice], reserved_names=reserved)
+        (row,) = self._review_reconcile(
+            [file], [choice], reserved_names=reserved, automatic=file.path if automatic else None
+        )
         return row
 
     def _reconcile_date_options(self) -> DateReviewFile:
-        file = self._with_assigned_date(self._reconcile_files[self._cursor])
-        if self._reconcile_rows[self._cursor].status == "Needs review":
-            suggestion = suggest_neighbor_date(
-                file, self._reconcile_files, file.zone or self.target_zone()
-            )
-            if suggestion is not None and suggestion not in file.dates.candidates:
-                dates = replace(file.dates, candidates=(*file.dates.candidates, suggestion))
-                file = replace(file, dates=dates)
-        return file
+        return self._with_assigned_date(self._reconcile_files[self._cursor])
 
     def action_next_reconcile_issue(self) -> None:
         if not self.reconcile_mode or self._reconcile_loading or not self._visible:

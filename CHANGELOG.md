@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.1.22
+
+- Fill missing filename times from matching recorded capture timestamps before considering older filesystem clocks.
+- Explain what each row needs in earliest-date review and require corroboration for close matches across minute boundaries.
+- Offer neighbor estimates only when the evidence fits the filename, and show their supporting photos.
+- Open the date picker at the first choice, support `j` and `k`, and preview the result of restoring the automatic choice.
+
 ## 0.1.21
 
 - Show proposed filenames and collision suffixes directly in earliest-date review. Apply the active filename cleanup rules.
