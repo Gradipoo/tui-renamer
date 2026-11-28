@@ -10,18 +10,27 @@ from textual.widgets import Checkbox
 
 from conftest import wait_for_folder_load, wait_for_reconcile_load
 from tui_renamer.app import RenamerApp
-from tui_renamer.date_batch import DateChange, apply_date_changes
+from tui_renamer.core import DateCandidate, FileFacts
+from tui_renamer.date_batch import (
+    DateChange,
+    DateReviewFile,
+    add_neighbor_suggestions,
+    apply_date_changes,
+)
 from tui_renamer.journal import Journal
 from tui_renamer.metadata import read_exif, write_image_exif_datetime
+from tui_renamer.reconcile import reconcile_dates
 from tui_renamer.reconcile_ui import ReconcileScreen
 from tui_renamer.table_view import TableView
 
 
-async def test_partial_filename_uses_complete_capture_and_undo(tmp_path: Path):
-    original = tmp_path / "2015-12-29-10.jpg"
-    target = tmp_path / "2015-12-29-204324-10.jpg"
+@pytest.mark.parametrize("partial", ["2015-12-29-10.jpg", "2015-12-29-2043-IMG10.jpg"])
+async def test_partial_filename_uses_complete_capture_and_undo(tmp_path: Path, partial: str):
+    original = tmp_path / partial
+    suffix = original.name.rsplit("-", 1)[-1]
+    target = tmp_path / f"2015-12-29-204324-{suffix}"
     capture = datetime(2015, 12, 29, 20, 43, 24, tzinfo=timezone.utc)
-    modified = datetime(2020, 1, 1, tzinfo=timezone.utc).timestamp()
+    modified = datetime(2014, 1, 1, tzinfo=timezone.utc).timestamp()
     Image.new("RGB", (8, 8), "red").save(original)
     assert write_image_exif_datetime(original, capture)
     os.utime(original, (modified, modified))
@@ -201,8 +210,10 @@ async def test_neighbor_estimate_stages_filename_and_mtime_without_capture(tmp_p
         app.selected = {index}
         app.refresh_view()
         app._move_to(index)
-        assert app._reconcile_rows[index].status == "Needs review"
-        await pilot.press("I")
+        assert app._reconcile_rows[index].hint == "C · Estimate available"
+        await pilot.press("C")
+        assert app.screen.choices[0].startswith("Suggested from neighbors")
+        await pilot.press("escape", "I")
         assert isinstance(app.screen, ReconcileScreen)
         options = app.screen.choices[0]
         suggestion = next(
@@ -230,3 +241,35 @@ async def test_neighbor_estimate_stages_filename_and_mtime_without_capture(tmp_p
         app.action_undo()
         await wait_for_reconcile_load(app, pilot)
         assert photo.stat().st_mtime == 1700000000
+
+
+@pytest.mark.parametrize(
+    ("has_capture", "minute", "expected"),
+    [(False, "1001", False), (True, "1000", False), (True, "1001", True)],
+)
+def test_neighbor_estimate_requires_capture_anchors_and_fits_filename(
+    tmp_path,
+    has_capture,
+    minute,
+    expected,
+):
+    zone = timezone.utc
+    left = datetime(2024, 2, 1, 10, 0, 45, tzinfo=zone)
+    right = datetime(2024, 2, 1, 10, 1, 15, tzinfo=zone)
+    files = []
+    for name, moment in (
+        ("IMG_1041.jpg", left),
+        (f"2024-02-01-{minute}-IMG_1042.jpg", None),
+        ("IMG_1043.jpg", right),
+    ):
+        facts = FileFacts()
+        if moment is not None:
+            label = "EXIF" if has_capture else "mtime"
+            facts.candidates.append(DateCandidate(label, "", moment, capture=has_capture))
+        dates = reconcile_dates(name, facts, zone)
+        files.append(
+            DateReviewFile(tmp_path / name, facts, dates, (1,), None, None, None, False, {})
+        )
+    [_, reviewed, _] = add_neighbor_suggestions(files, zone)
+    assert reviewed.dates.recommended is None
+    assert any(item.inferred for item in reviewed.dates.candidates) is expected

@@ -6,7 +6,7 @@ import os
 import sys
 from collections import Counter
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, tzinfo
 from pathlib import Path
 
@@ -20,7 +20,12 @@ from tui_renamer.metadata import (
     set_birthtime,
     write_file_metadata_and_offset,
 )
-from tui_renamer.reconcile import ReconcileCandidate, Reconciliation, neighbor_reconcile_candidate
+from tui_renamer.reconcile import (
+    ReconcileCandidate,
+    Reconciliation,
+    fits_partial_time,
+    neighbor_reconcile_candidate,
+)
 from tui_renamer.scan_candidates import numeric_stem
 from tui_renamer.scan_notes import notes_path_for
 from tui_renamer.scan_pairing import IMAGE_SUFFIXES
@@ -70,18 +75,39 @@ def photo_sequence(file: DateReviewFile) -> tuple[str, int] | None:
     return numeric_stem(stem.strip("-_ ."))
 
 
-def suggest_neighbor_date(
-    file: DateReviewFile, files: list[DateReviewFile], zone: tzinfo
+def add_neighbor_suggestions(files: list[DateReviewFile], zone: tzinfo) -> list[DateReviewFile]:
+    sequences: dict[tuple[str, int], list[DateReviewFile]] = {}
+    for file in files:
+        if (sequence := photo_sequence(file)) is not None:
+            sequences.setdefault(sequence, []).append(file)
+
+    result = []
+    for file in files:
+        if (
+            file.dates.recommended is None
+            and not file.timezone_issue
+            and file.dates.reason in {"", "Missing seconds", "Missing time of day"}
+        ):
+            suggestion = _suggest_neighbor_date(file, sequences, file.zone or zone)
+            if suggestion is not None:
+                dates = replace(file.dates, candidates=(*file.dates.candidates, suggestion))
+                file = replace(file, dates=dates)
+        result.append(file)
+    return result
+
+
+def _suggest_neighbor_date(
+    file: DateReviewFile, sequences: dict[tuple[str, int], list[DateReviewFile]], zone: tzinfo
 ) -> ReconcileCandidate | None:
     sequence = photo_sequence(file)
     if sequence is None:
         return None
     prefix, index = sequence
-    neighbors: dict[int, list[DateReviewFile]] = {}
-    for other in files:
-        pair = photo_sequence(other)
-        if pair is not None and pair[0] == prefix and abs(pair[1] - index) <= 10:
-            neighbors.setdefault(pair[1], []).append(other)
+    neighbors = {
+        number: sequences[prefix, number]
+        for number in range(index - 10, index + 11)
+        if (prefix, number) in sequences
+    }
     lower = max((number for number in neighbors if number < index), default=None)
     upper = min((number for number in neighbors if number > index), default=None)
     if (
@@ -93,20 +119,26 @@ def suggest_neighbor_date(
     anchors = []
     for number in (lower, upper):
         neighbor = neighbors[number][0]
-        exact = [
-            option
-            for option in neighbor.dates.candidates
-            if option.capture and option.precision == "second" and not option.blocked
-        ]
-        # Prefer actual capture metadata to a name. Conflicting capture dates are ambiguous.
-        captured = [option for option in exact if option != neighbor.dates.filename]
-        eligible = captured or exact
+        if neighbor.timezone_issue:
+            return None
+        eligible = [option for option in neighbor.dates.candidates if option.recorded_capture]
+        filename = neighbor.dates.filename
+        if not eligible and filename and filename.capture:
+            eligible = [filename]
         if not eligible or len({option.moment.timestamp() for option in eligible}) != 1:
             return None
         anchors.append((neighbor.path.name, eligible[0]))
-    return neighbor_reconcile_candidate(
+    suggestion = neighbor_reconcile_candidate(
         anchors[0], anchors[1], (index - lower) / (upper - lower), zone
     )
+    filename = file.dates.filename
+    if filename is not None and (
+        filename.blocked
+        or filename.precision == "second"
+        or (suggestion is not None and not fits_partial_time(filename, suggestion))
+    ):
+        return None
+    return suggestion
 
 
 @dataclass(frozen=True)
@@ -161,6 +193,7 @@ class DateReviewRow:
     new_name: str = ""
     offset: str = ""
     moment: datetime | None = None
+    hint: str = ""
 
     @property
     def fields(self) -> str:
@@ -253,22 +286,39 @@ def review_date_changes(
             lines.append(f"{header}{old}{separator}{new}")
 
         if file.revision is None:
-            rows.append(DateReviewRow("File unavailable or symbolic link."))
+            rows.append(
+                DateReviewRow("File unavailable or symbolic link.", hint="File unavailable")
+            )
             continue
         if choice is None:
             recommended = file.dates.recommended
+            reason = file.dates.reason or (
+                "Timezone unclear"
+                if any(item.blocked for item in file.dates.candidates)
+                else "No reliable date"
+            )
+            lines.append(reason + ".")
+            if file.dates.filename is not None:
+                filename = file.dates.filename
+                lines.append(
+                    f"Filename  {_display(filename.moment)} ({filename.precision} precision)"
+                )
+            recorded = [item for item in file.dates.candidates if item.recorded_capture]
+            lines.extend(f"{item.label}  {_display(item.moment)}" for item in recorded)
+            if recommended is not None and recommended.warning:
+                lines.append(recommended.warning)
+            estimate = any(item.inferred and item.assigned for item in file.dates.candidates)
+            hint = (
+                "Z · Timezone unclear"
+                if file.timezone_issue
+                else "C · Estimate available"
+                if estimate
+                else f"C · {reason}"
+            )
+            lines.append("Press C to review date sources.")
             if recommended is None:
-                if file.dates.filename and file.dates.filename.precision != "second":
-                    lines.append(
-                        "Incomplete filename date conflicts with other dates "
-                        "or has no complete match."
-                    )
-                lines.append("Choose a date source with I, or skip this file.")
-                rows.append(DateReviewRow("\n".join(lines)))
+                rows.append(DateReviewRow("\n".join(lines), hint=hint))
             else:
-                if recommended.warning:
-                    lines.append(recommended.warning)
-                lines.append("Choose or confirm a date source with I.")
                 rows.append(
                     DateReviewRow(
                         "\n".join(lines),
@@ -276,6 +326,7 @@ def review_date_changes(
                         recommended.label,
                         offset=format_offset(recommended.moment),
                         moment=recommended.moment,
+                        hint=hint,
                     )
                 )
             continue
@@ -283,11 +334,15 @@ def review_date_changes(
         moment = candidate.moment.replace(microsecond=0)
         clock = _display(moment)
         lines.append(f"Chosen date  {clock}  ·  {candidate.label}")
+        if file.dates.reason and candidate == file.dates.recommended:
+            lines.append(file.dates.reason + ".")
         if candidate.warning:
             lines.append(candidate.warning)
         if candidate.blocked:
             lines.append("Choose an unambiguous source with I.")
-            rows.append(DateReviewRow("\n".join(lines), clock, candidate.label))
+            rows.append(
+                DateReviewRow("\n".join(lines), clock, candidate.label, hint="C · Ambiguous clock")
+            )
             continue
         stamp = moment.timestamp()
         modified = filesystem and (file.modified is None or abs(stamp - file.modified) >= 0.001)
@@ -341,15 +396,19 @@ def review_date_changes(
         )
         status = "Needs review"
         change = None
+        hint = ""
         if file.path in invalid:
-            pass
+            hint = "i · Invalid filename"
         elif file.timezone_issue and (confirmed_zones is None or file.path not in confirmed_zones):
+            hint = "Z · Timezone unclear"
             lines.append("Confirm the date with C or choose a timezone with Z.")
         elif collision:
+            hint = "I · Name occupied"
             lines.append(
                 "Destination occupied. Choose a different source or exclude Filename with I."
             )
         elif capture and not candidate.capture and not candidate.inferred and embedded_changes:
+            hint = "I · Capture unavailable"
             lines.append(
                 "This source cannot set capture dates. "
                 "Choose another source or exclude Capture with I."
@@ -361,6 +420,8 @@ def review_date_changes(
                 )
             change = DateChange(file.path, target, moment, modified, birth, metadata, notes)
             status = "Update"
+            if candidate == file.dates.recommended and file.dates.reason.startswith("Capture "):
+                hint = "Update · Time filled"
         else:
             lines.append("No changes with these options")
             status = "Match"
@@ -375,6 +436,7 @@ def review_date_changes(
                 target.name,
                 format_offset(moment),
                 moment,
+                hint,
             )
         )
     return rows

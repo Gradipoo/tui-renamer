@@ -208,7 +208,11 @@ class ReconcileScreen(ModalScreen[ReconcileResult | None]):
 class ChooseReconcileDateScreen(ModalScreen[tuple[int, bool] | None]):
     """Review a date for one photo, with an explicit action for a batch."""
 
-    BINDINGS = [Binding("escape", "dismiss(None)", show=False)]
+    BINDINGS = [
+        Binding("escape", "dismiss(None)", show=False),
+        Binding("j", "next_candidate", show=False),
+        Binding("k", "previous_candidate", show=False),
+    ]
     DEFAULT_CSS = """
     ChooseReconcileDateScreen { align: center middle; }
     ChooseReconcileDateScreen #choose-date-dialog {
@@ -225,47 +229,58 @@ class ChooseReconcileDateScreen(ModalScreen[tuple[int, bool] | None]):
         source: str,
         count: int,
         choices: list[str],
-        initial: int,
         describe: Callable[[int], Text],
         *,
-        recommended: bool,
+        hint: str,
+        batch_choices: set[int],
     ) -> None:
         super().__init__()
         self.source = source
         self.count = count
         self.choices = choices
-        self.initial = initial
         self.describe = describe
-        self.recommended = recommended
+        self.hint = hint
+        self.batch_choices = batch_choices
 
     def compose(self) -> ComposeResult:
         with Vertical(id="choose-date-dialog"):
             yield Static(f"Choose date · {self.source}", markup=False)
             yield Static(
-                "Recommended date highlighted. ↑/↓ to preview, Enter to stage."
-                if self.recommended
-                else "Choose a source explicitly. ↑/↓ to preview, Enter to stage.",
+                f"{self.hint} · j/k or ↑/↓ to preview · Enter to stage · Esc to return",
                 markup=False,
             )
-            yield OptionList(
-                *self.choices, "Use automatic dates", id="choose-date-source", markup=False
-            )
+            if self.choices:
+                yield OptionList(*self.choices, id="choose-date-source", markup=False)
+            else:
+                yield Static("No usable date sources. Esc returns to Files.", markup=False)
             with VerticalScroll():
                 yield Static(id="choose-date-preview", markup=False)
             with Horizontal():
-                yield Button("Stage for this file", id="choose-date-stage", variant="primary")
-                if self.count > 1:
+                if self.choices:
+                    yield Button("Stage for this file", id="choose-date-stage", variant="primary")
+                if self.count > 1 and self.batch_choices:
                     yield Button(f"Assign to selection ({self.count})", id="choose-date-batch")
                 yield Button("Cancel", id="choose-date-cancel")
 
     def on_mount(self) -> None:
-        choices = self.query_one("#choose-date-source", OptionList)
-        choices.highlighted = self.initial
-        choices.focus()
-        self.show_preview(self.initial)
+        if self.choices:
+            choices = self.query_one("#choose-date-source", OptionList)
+            choices.highlighted = 0
+            choices.focus()
+            self.show_preview(0)
+
+    def action_next_candidate(self) -> None:
+        if self.choices:
+            self.query_one("#choose-date-source", OptionList).action_cursor_down()
+
+    def action_previous_candidate(self) -> None:
+        if self.choices:
+            self.query_one("#choose-date-source", OptionList).action_cursor_up()
 
     def show_preview(self, index: int) -> None:
         self.query_one("#choose-date-preview", Static).update(self.describe(index))
+        for button in self.query("#choose-date-batch"):
+            button.disabled = index not in self.batch_choices
 
     @on(OptionList.OptionHighlighted)
     def highlighted(self, event: OptionList.OptionHighlighted) -> None:

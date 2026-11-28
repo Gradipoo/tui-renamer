@@ -133,3 +133,41 @@ def test_estimated_filename_cannot_become_confirmed_capture():
     plan = reconcile_dates(name, FileFacts(), UTC)
     assert plan.filename and plan.filename.inferred and not plan.filename.capture
     assert plan.proposed_name(plan.filename) == name
+
+
+def test_matching_capture_wins_over_earlier_filesystem_time():
+    facts = FileFacts(
+        candidates=[
+            fact("mtime", "2024-02-01T11:55:00"),
+            fact("EXIF", "2024-02-01T12:00:34", capture=True),
+        ]
+    )
+    plan = reconcile_dates("2024-02-01-1200-trip.jpg", facts, UTC)
+    assert plan.earliest.label == "File modified"
+    assert plan.recommended.label == "Camera capture (EXIF)"
+    assert plan.proposed_name(plan.recommended) == "2024-02-01-120034-trip.jpg"
+
+
+@pytest.mark.parametrize("corroborated", [False, True])
+def test_near_minute_across_midnight_requires_corroboration(corroborated):
+    facts = FileFacts(candidates=[fact("EXIF", "2024-02-02T00:00:04", capture=True)])
+    if corroborated:
+        facts.candidates.append(fact("JSON photoTakenTime", "2024-02-02T00:00:04", capture=True))
+    plan = reconcile_dates("2024-02-01-2359-trip.jpg", facts, UTC)
+    if corroborated:
+        assert plan.proposed_name(plan.recommended) == "2024-02-02-000004-trip.jpg"
+    else:
+        assert plan.recommended is None
+        assert plan.reason == "Dates disagree"
+
+
+def test_partial_minute_with_competing_capture_dates_needs_review():
+    facts = FileFacts(
+        candidates=[
+            fact("EXIF", "2024-02-01T12:00:34", capture=True),
+            fact("JSON photoTakenTime", "2024-02-01T14:00:34", capture=True),
+        ]
+    )
+    plan = reconcile_dates("2024-02-01-1200-trip.jpg", facts, UTC)
+    assert plan.recommended is None
+    assert plan.reason == "Capture conflict"

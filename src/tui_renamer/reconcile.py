@@ -26,6 +26,17 @@ class ReconcileCandidate:
     assigned: bool = False
     inferred: bool = False
 
+    @property
+    def recorded_capture(self) -> bool:
+        return (
+            self.capture
+            and self.precision == "second"
+            and not self.blocked
+            and not self.inferred
+            and self.label not in {"Filename", "JSON creationTime", "QuickTime mvhd"}
+            and not self.label.endswith(" occurrence)")
+        )
+
 
 @dataclass(frozen=True)
 class Reconciliation:
@@ -35,6 +46,7 @@ class Reconciliation:
     recommended: ReconcileCandidate | None
     candidates: tuple[ReconcileCandidate, ...]
     stamp_span: tuple[int, int] | None
+    reason: str = ""
 
     def proposed_name(self, candidate: ReconcileCandidate, *, use_prefix: bool = True) -> str:
         if candidate.blocked or candidate.precision != "second":
@@ -109,12 +121,6 @@ def _recommended(
         return None
     filename_start, filename_end = _bounds(filename)
     earliest_start, earliest_end = _bounds(earliest)
-    if filename.precision != "second":
-        if earliest.precision == "second" and filename_start <= earliest_start < filename_end:
-            return earliest
-        if earliest_end < filename_start:
-            return earliest
-        return None
     if filename_end <= earliest_start:
         return filename
     if earliest_end < filename_start or (
@@ -124,10 +130,72 @@ def _recommended(
     return None
 
 
+CAPTURE_AGREEMENT = timedelta(seconds=15)
+
+
+def fits_partial_time(filename: ReconcileCandidate, candidate: ReconcileCandidate) -> bool:
+    start, end = _bounds(filename)
+    return start <= candidate.moment.astimezone(timezone.utc) < end
+
+
+def _partial_recommendation(
+    filename: ReconcileCandidate, options: list[ReconcileCandidate]
+) -> tuple[ReconcileCandidate | None, str]:
+    if filename.blocked:
+        return None, "Timezone unclear"
+    trusted = sorted(
+        (option for option in options if option.recorded_capture),
+        key=lambda option: option.moment.timestamp(),
+    )
+    matching = [option for option in trusted if fits_partial_time(filename, option)]
+    if (
+        len(trusted) > 1
+        and trusted[-1].moment.astimezone(timezone.utc) - trusted[0].moment.astimezone(timezone.utc)
+        > CAPTURE_AGREEMENT
+    ):
+        return None, "Capture conflict"
+    if matching:
+        return matching[0], "Capture fills missing time"
+    if len({item.label for item in trusted}) > 1 and filename.precision == "minute":
+        start, end = _bounds(filename)
+        near = [
+            option
+            for option in trusted
+            if start - CAPTURE_AGREEMENT
+            <= option.moment.astimezone(timezone.utc)
+            < end + CAPTURE_AGREEMENT
+        ]
+        if len(near) == len(trusted):
+            return near[0], "Capture matches near minute"
+    if filename.precision == "date":
+        # Preserve the existing handling of an earlier recorded capture or a same-day file clock.
+        earlier = (
+            trusted[0]
+            if trusted
+            else min(
+                (
+                    item
+                    for item in options
+                    if item.precision == "second"
+                    and not item.blocked
+                    and fits_partial_time(filename, item)
+                ),
+                key=lambda item: item.moment.timestamp(),
+                default=None,
+            )
+        )
+        _, end = _bounds(filename)
+        if earlier is not None and earlier.moment.astimezone(timezone.utc) < end:
+            return earlier, ("Earlier recorded capture" if trusted else "File time matches day")
+    return None, "Dates disagree" if trusted else (
+        "Missing seconds" if filename.precision == "minute" else "Missing time of day"
+    )
+
+
 def reconcile_dates(
     name: str, facts: FileFacts, zone: tzinfo, *, per_file_zone: bool = False
 ) -> Reconciliation:
-    """Compare the actual filename's date to the earliest eligible file fact."""
+    """Resolve a filename against recorded captures and filesystem timestamps."""
     wall, precision, span = filename_date_match(name)
     filename = None
     if wall is not None and precision is not None:
@@ -174,10 +242,14 @@ def reconcile_dates(
     earliest = options.get(source)
     if per_file_zone and options:
         earliest = min(options.values(), key=lambda item: item.moment.timestamp())
-    recommended = _recommended(filename, earliest)
+    if filename is not None and filename.precision != "second":
+        recommended, reason = _partial_recommendation(filename, list(options.values()))
+    else:
+        recommended = _recommended(filename, earliest)
+        reason = ""
     candidates = dict.fromkeys((recommended, filename, earliest, *options.values(), *folds))
     candidates.pop(None, None)
-    return Reconciliation(name, filename, earliest, recommended, tuple(candidates), span)
+    return Reconciliation(name, filename, earliest, recommended, tuple(candidates), span, reason)
 
 
 def _fold_options(candidate: ReconcileCandidate, *, capture: bool) -> list[ReconcileCandidate]:
