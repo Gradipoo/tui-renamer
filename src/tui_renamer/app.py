@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 from time import monotonic
 
 from rich.style import Style
@@ -1224,6 +1224,7 @@ class RenamerApp(App[None]):
         self.debug_log = DebugLog(log_path)
         self.preview_on = True
         self._thumbs = file_preview.ThumbCache()
+        self._preview_read_lock = Lock()
         self._preview_gen = 0
         self._preview_timer = None
         self._find_open = False
@@ -3236,11 +3237,25 @@ class RenamerApp(App[None]):
     @work(thread=True, exclusive=True, group="preview", exit_on_error=False)
     def _load_preview(self, path_str: str, generation: int) -> None:
         path = Path(path_str)
-        try:
-            result = file_preview.build_preview(path, self._thumbs)
-        except Exception:
-            result = file_preview.plain_preview(path)
+        with self._preview_read_lock:
+            if generation != self._preview_gen:
+                return
+            try:
+                result = file_preview.build_preview(path, self._thumbs)
+            except Exception:
+                result = file_preview.plain_preview(path)
         self.call_from_thread(self._apply_preview, path_str, generation, result)
+
+    def _settle_preview_reads(self) -> None:
+        """Close current preview reads and prevent stale reads from starting before writes."""
+        self._preview_gen += 1
+        if self._preview_timer is not None:
+            self._preview_timer.stop()
+            self._preview_timer = None
+        # Textual cannot cancel a decoder already running in a thread.
+        # Its reply to the UI is sent after releasing the lock.
+        with self._preview_read_lock:
+            pass
 
     def _apply_preview(self, path_str: str, generation: int, result: file_preview.Preview) -> None:
         if not self._preview_current(generation, path_str):
@@ -4043,6 +4058,7 @@ class RenamerApp(App[None]):
         pairs: list[tuple[Path, str]],
         pending: list[PendingScan],
     ) -> None:
+        self._settle_preview_reads()
         ops: list[RenameOp | MetaOp] = []
         path_map: dict[Path, Path] = {}
         renamed = 0
@@ -4193,6 +4209,7 @@ class RenamerApp(App[None]):
         )
 
     def _do_mtime(self, indexes: list[int]) -> None:
+        self._settle_preview_reads()
         local = _local_zone()
         batch = Batch("mtime")
         updated = 0
@@ -4944,6 +4961,7 @@ class RenamerApp(App[None]):
         self._ask(question, confirm)
 
     def _do_reconcile_dates(self, changes: list[DateChange], zone: tzinfo) -> None:
+        self._settle_preview_reads()
         completed: set[Path] = set()
         batch, moved, details, errors = apply_date_changes(
             changes,
@@ -5016,6 +5034,7 @@ class RenamerApp(App[None]):
         self._ask(question, lambda: self._do_dates(todo))
 
     def _do_dates(self, todo: list[DatePlanItem]) -> None:
+        self._settle_preview_reads()
         zone = self.target_zone()
         batch = Batch("dates")
         ok = 0
@@ -5099,6 +5118,7 @@ class RenamerApp(App[None]):
         self._ask(question, lambda: self._do_timezone(indexes))
 
     def _do_timezone(self, indexes: list[int]) -> None:
+        self._settle_preview_reads()
         zone = self.target_zone()
         batch = Batch("timezone")
         counts = WriteCounts()
@@ -5174,6 +5194,7 @@ class RenamerApp(App[None]):
         )
 
     def _do_geodata(self, indexes: list[int]) -> None:
+        self._settle_preview_reads()
         batch = Batch("geodata")
         updated = 0
         errors = 0
@@ -5212,7 +5233,7 @@ class RenamerApp(App[None]):
         if self._loading:
             return
         self._begin()
-        self._preview_gen += 1
+        self._settle_preview_reads()
         self.workers.cancel_group(self, "preview")
         self.workers.cancel_group(self, "preview-show")
         self._thumbs = file_preview.ThumbCache()

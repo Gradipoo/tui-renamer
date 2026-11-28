@@ -1,14 +1,17 @@
 """Action groups, pending scope and recovery feedback use the actual file operations."""
 
+import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Event, current_thread, main_thread
 
 from PIL import Image
 from textual.widgets import Button, Collapsible, Static
 
 from conftest import wait_for_folder_load
+from tui_renamer import preview
 from tui_renamer.app import ConfirmScreen, RenamerApp, ResultScreen
-from tui_renamer.core import plan_filename_dates
+from tui_renamer.core import plan_filename_dates, rename_paths
 from tui_renamer.journal import MetaOp
 from tui_renamer.scan_bits import PendingScan, ScanSession
 from tui_renamer.table_view import TableView
@@ -328,3 +331,44 @@ async def test_resize_during_table_rebuild_updates_compact_layout(tmp_path: Path
         await pilot.pause()
         assert not app.screen.has_class("-compact")
         assert app.query_one("#detail").display
+
+
+async def test_rename_waits_for_open_preview_before_writing(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "original.txt"
+    source.write_text("fixture")
+    app = RenamerApp(tmp_path)
+    started, release, closed = Event(), Event(), Event()
+    lock = app._preview_read_lock
+
+    class ReadGate:
+        def __enter__(self):
+            if current_thread() is main_thread():
+                release.set()
+            lock.acquire()
+
+        def __exit__(self, *_):
+            lock.release()
+
+    def read(path, _cache):
+        if path == source and not started.is_set():
+            with path.open("rb"):
+                started.set()
+                assert release.wait(5)
+            closed.set()
+        return preview.plain_preview(path)
+
+    def rename(pairs):
+        assert closed.is_set()
+        return rename_paths(pairs)
+
+    monkeypatch.setattr(app, "_preview_read_lock", ReadGate())
+    monkeypatch.setattr(preview, "build_preview", read)
+    monkeypatch.setattr("tui_renamer.app.rename_paths", rename)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await wait_for_folder_load(app, pilot)
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            app._do_apply([(source, "renamed.txt")], [])
+            assert (tmp_path / "renamed.txt").read_text() == "fixture"
+        finally:
+            release.set()
