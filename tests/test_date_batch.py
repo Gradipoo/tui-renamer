@@ -186,7 +186,10 @@ async def test_batch_applies_hidden_files_and_leaves_unresolved_rows(tmp_path: P
         assert files[1].name in app.screen.question
         await pilot.press("y")
         wanted = datetime(2001, 2, 3, 4, 5, 6, tzinfo=timezone.utc).timestamp()
-        assert [path.stat().st_mtime for path in files] == [wanted, wanted, 1700000000]
+        renamed_visible = tmp_path / "2001-02-03-040507-visible.jpg"
+        assert not files[0].exists() and renamed_visible.stat().st_mtime == wanted
+        assert files[1].stat().st_mtime == wanted
+        assert files[2].stat().st_mtime == 1700000000
         assert app.reconcile_mode
         assert app.table_view.extension == "jpg"
 

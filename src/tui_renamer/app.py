@@ -2118,9 +2118,9 @@ class RenamerApp(App[None]):
     def _desired_flex(self) -> tuple[int, int]:
         if self.reconcile_mode:
             if self._table_viewport() >= 128:
-                width = self._flex_width(92, 8, 2)
+                width = self._flex_width(113, 8, 2)
             else:
-                width = self._flex_width(27, 4, 2)
+                width = self._flex_width(31, 4, 2)
             return width, width
         if self.date_mode:
             return self._flex_width(63, 8, 1), 19
@@ -2192,7 +2192,7 @@ class RenamerApp(App[None]):
 
     def _column_keys(self) -> tuple[str, ...]:
         if self.reconcile_mode:
-            return ("mark", "name", "new", "status", "date", "zone", "source", "fields")
+            return ("mark", "name", "new", "zone", "status", "date", "source", "fields")
         if self.date_mode:
             return ("mark", "fit", "flag", "miss", "file", "cur", "new", "status")
         if self.mtime_mode:
@@ -4458,12 +4458,15 @@ class RenamerApp(App[None]):
             zone = resolve_tz(override) if override else recorded or resolve_tz(default)
         name = override or default or "Local System"
         if override:
+            zone_label = f"Override {name}"
             note = f"Unzoned clocks use {name} (photo override)."
             if recorded is not None:
                 note += f" Recorded capture source: {facts.capture_label}."
         elif recorded is not None:
+            zone_label = f"Recorded {format_offset(facts.capture_wall.replace(tzinfo=recorded))}"
             note = f"Recorded timezone · {facts.capture_label}"
         else:
+            zone_label = f"Assumed {name}"
             note = f"Unzoned clocks use {name} (folder default)."
         date_facts = facts
         if file.birth is None:
@@ -4493,7 +4496,14 @@ class RenamerApp(App[None]):
             )
             if 900 <= delta <= 14 * 3600 and delta % 900 == 0:
                 issue = "Filename and capture clocks differ by a possible timezone offset."
-        return replace(file, dates=dates, zone=zone, zone_note=note, timezone_issue=issue)
+        return replace(
+            file,
+            dates=dates,
+            zone=zone,
+            zone_note=note,
+            timezone_issue=issue,
+            zone_label=zone_label,
+        )
 
     @staticmethod
     def _nearby_offsets(files: list[DateReviewFile]) -> dict[Path, str]:
@@ -4662,7 +4672,7 @@ class RenamerApp(App[None]):
         files: list[DateReviewFile],
         options: list[tuple[int | None, bool, bool, bool, bool]],
         *,
-        reserved_names: Iterable[str] = (),
+        preview_index: int | None = None,
         automatic: Path | None = None,
     ) -> list[DateReviewRow]:
         indexes = {path: index for index, path in enumerate(self.files)}
@@ -4670,8 +4680,10 @@ class RenamerApp(App[None]):
 
         def build_name(file: DateReviewFile, candidate: ReconcileCandidate) -> str:
             stamp = filename_clock_text(candidate.moment)
-            if candidate.inferred or (
-                file.dates.filename and file.dates.filename.inferred and not candidate.capture
+            if (
+                candidate.precision == "minute"
+                or candidate.inferred
+                or (file.dates.filename and file.dates.filename.inferred and not candidate.capture)
             ):
                 stamp += ESTIMATED_DATE_SUFFIX
             stem = file.path.stem
@@ -4694,7 +4706,12 @@ class RenamerApp(App[None]):
             birth_available=birth_supported(self.setfile),
             build_name=build_name,
             confirmed_zones=confirmed_zones,
-            reserved_names=reserved_names,
+            fixed_names={
+                self.files[index]
+                for index in self.locked.keys() | self.manual.keys()
+                if index < len(self.files)
+            },
+            preview_index=preview_index,
         )
 
     def _plan_reconcile_rows(self) -> None:
@@ -4721,9 +4738,9 @@ class RenamerApp(App[None]):
             ("Sel", "mark", 3),
             ("File", "name", self._name_width),
             ("New", "new", self._new_width),
+            ("Photo zone", "zone", 28),
             ("State / action", "status", 24),
             ("Target date", "date", 19),
-            ("Zone", "zone", 7),
             ("Source", "source", 15),
             ("Changes", "fields", 24),
         ):
@@ -4734,25 +4751,40 @@ class RenamerApp(App[None]):
             (
                 "✓" if index in self.selected else "",
                 fit_middle(path.name, self._name_width),
-                self._styled(
-                    row.new_name or path.name,
-                    self._new_width,
-                    "green" if row.new_name and row.new_name != path.name else "dim",
-                ),
+                self._reconcile_new_cell(path, row),
+                self._reconcile_zone_cell(index),
                 Text(
                     row.hint or row.status, style="yellow" if row.status == "Needs review" else ""
                 ),
                 row.moment.astimezone(resolve_tz(self._display_zone)).strftime("%Y-%m-%d %H:%M:%S")
                 if row.moment and self._display_zone
                 else row.date[:19],
-                format_offset(row.moment.astimezone(resolve_tz(self._display_zone)))
-                if row.moment and self._display_zone
-                else row.offset,
                 fit_middle(row.source, 15),
                 Text(row.fields, style="green" if row.change is not None else "dim"),
             )
             for index, (path, row) in enumerate(zip(self.files, self._reconcile_rows, strict=True))
         ]
+
+    def _reconcile_new_cell(self, path: Path, row: DateReviewRow) -> Text:
+        name = row.new_name or path.name
+        width = self._new_width
+        style = "green" if name != path.name else "dim"
+        if name != path.name and len(name) > width and row.filename_stamp:
+            start = name.find(row.filename_stamp)
+            if start >= 0:
+                end = start + len(row.filename_stamp)
+                if end >= width:
+                    return Text("…" + name[end - width + 2 : end] + "…", style=style)
+                return Text(name[: width - 1] + "…", style=style)
+        return self._styled(name, width, style)
+
+    def _reconcile_zone_cell(self, index: int) -> Text:
+        if self._reconcile_loading or index >= len(self._reconcile_files):
+            return Text("—", style="dim")
+        file = self._reconcile_files[index]
+        if self._needs_photo_timezone(index):
+            return Text("Unresolved · " + file.zone_label, style="yellow", overflow="ellipsis")
+        return Text(file.zone_label, overflow="ellipsis")
 
     def action_choose_reconcile_date(self) -> None:
         if (
@@ -4769,20 +4801,15 @@ class RenamerApp(App[None]):
         selection = [self.files[index] for index in sorted(self.selected)]
         candidates = sorted(
             (item for item in source.dates.candidates if not item.blocked),
-            key=lambda item: (
-                item != source.dates.recommended or item.precision != "second",
-                not item.inferred,
-                item.precision != "second",
-                not item.recorded_capture,
-                not item.capture,
-                item.moment.timestamp(),
-            ),
+            key=lambda item: item.moment.timestamp(),
         )
         has_override = (
             source.path in self._reconcile_overrides or source.path in self._reconcile_assigned
         )
         choices = [
             f"{item.label} · {item.moment:%Y-%m-%d %H:%M:%S} {format_offset(item.moment)}"
+            + (" · seconds assumed" if item.precision == "minute" else "")
+            + (" · Recommended" if item == source.dates.recommended else "")
             for item in candidates
         ]
         if has_override:
@@ -4791,9 +4818,7 @@ class RenamerApp(App[None]):
         row = self._reconcile_rows[self._cursor]
         hint = row.hint or source.dates.reason
         if not hint:
-            hint = (
-                "Recommended date first." if source.dates.recommended else "Choose a date source."
-            )
+            hint = "Earliest to latest."
 
         def describe(index: int) -> Text:
             if index == len(candidates):
@@ -4867,13 +4892,12 @@ class RenamerApp(App[None]):
         *,
         automatic: bool = False,
     ) -> DateReviewRow:
-        # Only earlier rows can have claimed a different name before this one.
-        reserved = [path.name for path in self.files]
-        reserved.extend(
-            row.new_name for row in self._reconcile_rows[: self._cursor] if row.new_name
-        )
+        files = [self._with_assigned_date(item) for item in self._reconcile_files]
+        options = [self._reconcile_options(item) for item in files]
+        files[self._cursor] = file
+        options[self._cursor] = choice
         (row,) = self._review_reconcile(
-            [file], [choice], reserved_names=reserved, automatic=file.path if automatic else None
+            files, options, preview_index=self._cursor, automatic=file.path if automatic else None
         )
         return row
 

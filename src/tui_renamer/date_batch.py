@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import os
 import sys
-from collections import Counter
-from collections.abc import Callable, Iterable
+from collections import Counter, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, replace
-from datetime import datetime, tzinfo
+from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 
-from tui_renamer.core import FileFacts, format_offset
+from tui_renamer.core import FileFacts, filename_clock_text, format_offset
 from tui_renamer.journal import Batch, Journal, RenameOp, move_to_free_path
 from tui_renamer.metadata import (
     IMAGE_EXTENSIONS,
@@ -23,6 +23,7 @@ from tui_renamer.metadata import (
 from tui_renamer.reconcile import (
     ReconcileCandidate,
     Reconciliation,
+    clock_warning,
     fits_partial_time,
     neighbor_reconcile_candidate,
 )
@@ -53,6 +54,7 @@ class DateReviewFile:
     zone: tzinfo | None = None
     zone_note: str = ""
     timezone_issue: str = ""
+    zone_label: str = ""
 
     def is_current(self) -> bool:
         return (
@@ -194,6 +196,7 @@ class DateReviewRow:
     offset: str = ""
     moment: datetime | None = None
     hint: str = ""
+    filename_stamp: str = ""
 
     @property
     def fields(self) -> str:
@@ -231,6 +234,53 @@ def _free_review_name(path: Path, name: str, reserved: set[str]) -> str:
         name = f"{stem}-{number:02d}{suffix}"
 
 
+def _filename_seconds(
+    files: list[DateReviewFile], generated: dict[int, ReconcileCandidate]
+) -> dict[int, datetime]:
+    """Allocate wall-clock seconds independently of the times written to media."""
+    existing = {}
+    occupied: dict[datetime, set[int]] = defaultdict(set)
+    for index, file in enumerate(files):
+        candidate = file.dates.filename
+        if candidate and candidate.precision == "second":
+            clock = candidate.moment.replace(tzinfo=None, microsecond=0)
+            existing[index] = clock
+            occupied[clock].add(index)
+
+    groups: dict[datetime, list[int]] = defaultdict(list)
+    for index, candidate in generated.items():
+        groups[candidate.moment.replace(tzinfo=None, microsecond=0)].append(index)
+
+    result: dict[int, datetime] = {}
+    claimed: set[datetime] = set()
+    second = timedelta(seconds=1)
+    latest = datetime.max.replace(microsecond=0)
+    for base, indexes in sorted(groups.items()):
+        members = set(indexes)
+        zones = {generated[index].moment.tzinfo for index in indexes}
+        slots = {}
+        clock = base
+        while len(slots) < len(indexes):
+            if (
+                clock not in claimed
+                and (clock == base or clock not in groups)
+                and (clock not in occupied or occupied[clock] <= members)
+                and (clock == base or not any(clock_warning(clock, zone) for zone in zones))
+            ):
+                slots[clock] = None
+                claimed.add(clock)
+            if clock == latest:
+                break
+            clock += second
+        # Reuse already allocated seconds if only part of a group was applied.
+        for index in indexes:
+            if (clock := existing.get(index)) in slots:
+                result[index] = clock
+                del slots[clock]
+        result.update(zip((index for index in indexes if index not in result), slots))
+    return result
+
+
 def review_date_changes(
     files: list[DateReviewFile],
     options: list[tuple[int | None, bool, bool, bool, bool]],
@@ -241,25 +291,51 @@ def review_date_changes(
     birth_available: bool,
     confirmed_zones: set[Path] | None = None,
     build_name: Callable[[DateReviewFile, ReconcileCandidate], str] | None = None,
-    reserved_names: Iterable[str] = (),
+    fixed_names: set[Path] | None = None,
+    preview_index: int | None = None,
 ) -> list[DateReviewRow]:
     proposed = []
     reserved = {file.path.name.casefold() for file in files}
-    reserved.update(name.casefold() for name in reserved_names)
     invalid = set()
-    for file, (choice, filenames, _, _, _) in zip(files, options, strict=True):
+    fixed_names = fixed_names or set()
+    confirmed_zones = confirmed_zones or set()
+    generated = {
+        index: file.dates.candidates[choice]
+        for index, (file, (choice, filenames, _, _, _)) in enumerate(
+            zip(files, options, strict=True)
+        )
+        if (
+            filenames
+            and not file.locked
+            and file.revision is not None
+            and file.path not in fixed_names
+            and choice is not None
+            and file.dates.candidates[choice].can_name
+            and (not file.timezone_issue or file.path in confirmed_zones)
+        )
+    }
+    seconds = _filename_seconds(files, generated)
+    for index, (file, (choice, filenames, _, _, _)) in enumerate(zip(files, options, strict=True)):
         name = file.path.name
-        if filenames and not file.locked and choice is not None:
+        if index in generated and index not in seconds:
+            invalid.add(file.path)
+        elif filenames and not file.locked and choice is not None:
             candidate = file.dates.candidates[choice]
-            if build_name is None:
-                name = file.dates.proposed_name(candidate, use_prefix=prefix)
-            elif not candidate.blocked and candidate.precision == "second":
-                name = build_name(file, candidate)
+            if candidate.can_name:
+                if index in seconds:
+                    filename_moment = seconds[index].replace(tzinfo=candidate.moment.tzinfo)
+                    candidate = replace(candidate, moment=filename_moment)
+                if build_name is None:
+                    name = file.dates.proposed_name(candidate, use_prefix=prefix)
+                else:
+                    name = build_name(file, candidate)
                 if Path(name).name != name or name in {"", ".", ".."} or "\0" in name:
                     invalid.add(file.path)
                     name = file.path.name
-                elif name != file.path.name:
+                elif name != file.path.name and file.path in fixed_names:
                     name = _free_review_name(file.path, name, reserved)
+                if name != file.path.name:
+                    reserved.add(name.casefold())
         proposed.append(file.path.with_name(name))
     claimed = Counter(
         target.name.casefold()
@@ -267,9 +343,11 @@ def review_date_changes(
         if target != file.path
     )
     rows = []
-    for file, target, (choice, filenames, filesystem, creation, capture) in zip(
-        files, proposed, options, strict=True
+    for index, (file, target, (choice, filenames, filesystem, creation, capture)) in enumerate(
+        zip(files, proposed, options, strict=True)
     ):
+        if preview_index is not None and index != preview_index:
+            continue
         lines = [file.path.name]
         if file.zone_note:
             lines.append(file.zone_note)
@@ -355,16 +433,23 @@ def review_date_changes(
             if value != (desired := reconcile_metadata_target(file.path, tag, moment))
         ]
         metadata = capture and candidate.capture and bool(embedded_changes)
+        filename_offset = (
+            int((seconds[index] - moment.replace(tzinfo=None)).total_seconds())
+            if index in seconds
+            else 0
+        )
         if target != file.path:
             add_diff("Filename", file.path.name, target.name)
-        elif file.path in invalid:
-            lines.append("Proposed filename is invalid. Edit the name before applying.")
-        elif filenames and file.locked:
+        if filename_offset:
+            lines.append(f"Filename stamp +{filename_offset}s to avoid a duplicate second.")
+        if target == file.path and file.path in invalid:
+            lines.append("Proposed filename is invalid or has no available second.")
+        elif target == file.path and filenames and file.locked:
             lines.append("Filename has a staged or locked name")
-        elif filenames:
+        elif target == file.path and filenames:
             lines.append(
                 "Filename already matches"
-                if candidate.precision == "second"
+                if candidate.can_name
                 else "Filename needs a complete timestamp"
             )
         if modified:
@@ -380,6 +465,8 @@ def review_date_changes(
             lines.append("Creation time already matches")
         if capture and candidate.inferred:
             lines.append("Capture metadata excluded for this estimated date")
+        elif capture and candidate.precision != "second":
+            lines.append("Capture metadata excluded because the timestamp is partial.")
         elif capture and not _metadata_available(file.path, exiftool):
             lines.append("Capture write unavailable for this file type")
         if metadata:
@@ -399,7 +486,7 @@ def review_date_changes(
         hint = ""
         if file.path in invalid:
             hint = "i · Invalid filename"
-        elif file.timezone_issue and (confirmed_zones is None or file.path not in confirmed_zones):
+        elif file.timezone_issue and file.path not in confirmed_zones:
             hint = "Z · Timezone unclear"
             lines.append("Confirm the date with C or choose a timezone with Z.")
         elif collision:
@@ -407,7 +494,13 @@ def review_date_changes(
             lines.append(
                 "Destination occupied. Choose a different source or exclude Filename with I."
             )
-        elif capture and not candidate.capture and not candidate.inferred and embedded_changes:
+        elif (
+            capture
+            and candidate.precision == "second"
+            and not candidate.capture
+            and not candidate.inferred
+            and embedded_changes
+        ):
             hint = "I · Capture unavailable"
             lines.append(
                 "This source cannot set capture dates. "
@@ -420,11 +513,15 @@ def review_date_changes(
                 )
             change = DateChange(file.path, target, moment, modified, birth, metadata, notes)
             status = "Update"
-            if candidate == file.dates.recommended and file.dates.reason.startswith("Capture "):
+            if filename_offset:
+                hint = f"Name +{filename_offset}s"
+            elif candidate == file.dates.recommended and file.dates.reason.startswith("Capture "):
                 hint = "Update · Time filled"
         else:
             lines.append("No changes with these options")
             status = "Match"
+            if filename_offset:
+                hint = f"Match · Name +{filename_offset}s"
         rows.append(
             DateReviewRow(
                 "\n".join(lines),
@@ -437,6 +534,7 @@ def review_date_changes(
                 format_offset(moment),
                 moment,
                 hint,
+                filename_clock_text(seconds[index]) if index in seconds else "",
             )
         )
     return rows
