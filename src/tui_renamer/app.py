@@ -334,28 +334,31 @@ class ConfirmScreen(ModalScreen[bool]):
         Binding("n,escape", "answer(False)", show=False),
     ]
 
-    def __init__(self, question: str) -> None:
+    def __init__(self, question: str, *, can_apply: bool = True) -> None:
         super().__init__()
         self.question = question
+        self.can_apply = can_apply
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
             with VerticalScroll(id="confirm-details"):
                 yield Static(self.question, id="confirm-question", markup=False)
-            yield Button("Yes", id="yes")
-            yield Button("No", id="no")
+            if self.can_apply:
+                yield Button("Yes", id="yes")
+            yield Button("No" if self.can_apply else "Back", id="no")
 
     def on_mount(self) -> None:
         self.query_one("#no", Button).focus()
 
     def action_answer(self, yes: bool) -> None:
-        self.dismiss(yes)
+        if not yes or self.can_apply:
+            self.dismiss(yes)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "yes":
-            self.dismiss(True)
+            self.action_answer(True)
         elif event.button.id == "no":
-            self.dismiss(False)
+            self.action_answer(False)
 
 
 class ResultScreen(ModalScreen[None]):
@@ -2681,7 +2684,7 @@ class RenamerApp(App[None]):
         if self.reconcile_mode:
             targets = {self.files[index] for index in self._changing & self._reconcile_scope}
             summary = f"Apply earliest dates: {len(targets)} files"
-            hint = f"{self._reconcile_issue_count()} need review · I Edit highlighted file"
+            hint = f"{self._reconcile_issue_count()} need review · Space marks · Enter reviews"
         elif self.date_mode:
             paths = (
                 [self.files[index] for index in sorted(self.selected) if index < len(self.files)]
@@ -4007,8 +4010,9 @@ class RenamerApp(App[None]):
             self.visual = False
             self.anchor = None
             self.set_status("Visual select off")
-            self.refresh_view()
-            return
+            self.refresh_view(keep_position=True)
+            if not self.reconcile_mode:
+                return
         visible = set(self._visible) if visible_only else None
         if self.reconcile_mode:
             self._ask_reconcile_dates(visible)
@@ -4968,15 +4972,28 @@ class RenamerApp(App[None]):
         if self._reconcile_loading:
             return
         scope = self._reconcile_scope if visible is None else visible
-        changes = [
-            change
-            for index in sorted(scope)
-            if (change := self._reconcile_rows[index].change) is not None
+        rows = [(self.files[index], self._reconcile_rows[index]) for index in sorted(scope)]
+        changes = [row.change for _, row in rows if row.change is not None]
+        blocked = [
+            f"{path.name} · {row.hint or row.status}"
+            for path, row in rows
+            if row.status == "Needs review"
         ]
-        issues = sum(self._reconcile_rows[index].status == "Needs review" for index in scope)
-        if not changes:
+        issues = len(blocked)
+        if not changes and visible is None and not self.selected:
             self.set_status(f"No ready changes. {issues} need review.")
             self._update_status()
+            return
+        if not changes:
+            reasons = [f"{path.name} · {row.hint or row.status}" for path, row in rows]
+            question = (
+                f"No changes ready for {len(rows)} marked files.\n"
+                "Your selection is kept. Return to Files to review these rows."
+            )
+            if visible is not None:
+                question = f"No changes ready for {len(rows)} visible files."
+            question += "\n\n" + "\n".join(reasons)
+            self.push_screen(ConfirmScreen(question, can_apply=False))
             return
         files = {file.path: file for file in self._reconcile_files}
         zone = self.target_zone()
@@ -4989,9 +5006,19 @@ class RenamerApp(App[None]):
             f"{issues} need review. Session undo available until quit."
             + self._hidden_scope(item.path for item in changes)
         )
-        renames = [f"{item.path.name} → {item.target.name}" for item in changes if item.rename]
-        if renames:
-            question += "\n\nProposed filenames\n" + "\n".join(renames)
+        proposals = []
+        for _, row in rows:
+            change = row.change
+            if change is not None:
+                names = (
+                    f"{change.path.name} → {change.target.name}"
+                    if change.rename
+                    else change.path.name
+                )
+                proposals.append(f"{names} · {row.fields} · {row.date}")
+        question += "\n\nReady changes\n" + "\n".join(proposals)
+        if blocked:
+            question += "\n\nNeeds review · excluded from Apply\n" + "\n".join(blocked)
 
         def confirm() -> None:
             if any(

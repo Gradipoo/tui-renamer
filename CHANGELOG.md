@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.1.24
+
+- Open the confirmation for marked files or a range selection on the first Enter in earliest-date review.
+- List ready changes and explain which marked files still need review. Keep the selection when returning without applying.
+
 ## 0.1.23
 
 - List date choices in chronological order and label the recommendation.
