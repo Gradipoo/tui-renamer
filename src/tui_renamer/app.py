@@ -1229,7 +1229,7 @@ class RenamerApp(App[None]):
         log_path = directory / "renamer_debug.log" if debug else None
         self.debug_log = DebugLog(log_path)
         self.preview_on = True
-        self._thumbs = file_preview.ThumbCache()
+        self._thumbs = file_preview.ThumbCache(jxl_dir=file_preview.jxl_cache_dir())
         self._preview_read_lock = Lock()
         self._preview_gen = 0
         self._preview_timer = None
@@ -1310,6 +1310,7 @@ class RenamerApp(App[None]):
         self._start_folder_load()
 
     def on_unmount(self) -> None:
+        self._preview_gen += 1
         self._invalidate_reconcile_load()
         self._folder_cancel.set()
         self._folder_generation += 1
@@ -3227,8 +3228,8 @@ class RenamerApp(App[None]):
         timer = self._preview_timer
         if timer is not None:
             timer.stop()
+        self._preview_gen += 1
         if not self._visible:
-            self._preview_gen += 1
             self.query("#preview-image").remove()
             self.query_one("#preview-caption", Static).update("No file selected")
             self.query_one("#preview-fallback", Static).update("")
@@ -3257,7 +3258,12 @@ class RenamerApp(App[None]):
             if generation != self._preview_gen:
                 return
             try:
-                result = file_preview.build_preview(path, self._thumbs)
+                if path.suffix.lower() in file_preview.JXL_SUFFIXES:
+                    result = file_preview.build_preview(
+                        path, self._thumbs, cancelled=lambda: generation != self._preview_gen
+                    )
+                else:
+                    result = file_preview.build_preview(path, self._thumbs)
             except Exception:
                 result = file_preview.plain_preview(path)
         self.call_from_thread(self._apply_preview, path_str, generation, result)
@@ -3268,8 +3274,8 @@ class RenamerApp(App[None]):
         if self._preview_timer is not None:
             self._preview_timer.stop()
             self._preview_timer = None
-        # Textual cannot cancel a decoder already running in a thread.
-        # Its reply to the UI is sent after releasing the lock.
+        # JPEG XL subprocesses observe the new generation and stop.
+        # Wait for any remaining reads before a file write.
         with self._preview_read_lock:
             pass
 
@@ -5383,7 +5389,7 @@ class RenamerApp(App[None]):
         self._settle_preview_reads()
         self.workers.cancel_group(self, "preview")
         self.workers.cancel_group(self, "preview-show")
-        self._thumbs = file_preview.ThumbCache()
+        self._thumbs = file_preview.ThumbCache(jxl_dir=file_preview.jxl_cache_dir())
         self._facts.clear()
         self.query("#preview-image").remove()
 

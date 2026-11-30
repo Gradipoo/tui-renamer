@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
+import struct
 import subprocess
+import sys
+import tempfile
 import threading
+import time
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 from PIL import Image as PILImage
-from PIL import UnidentifiedImageError
+from PIL import ImageOps, UnidentifiedImageError
 
 from tui_renamer.cr3 import embedded_preview_jpeg
 from tui_renamer.extras import offer_for
@@ -71,28 +77,99 @@ class Preview:
 class ThumbCache:
     """Small LRU keyed by path, size, and mtime."""
 
-    def __init__(self, limit: int = CACHE_LIMIT) -> None:
+    def __init__(self, limit: int = CACHE_LIMIT, *, jxl_dir: Path | None = None) -> None:
         self.limit = limit
-        self._items: OrderedDict[tuple[str, int, int], Any] = OrderedDict()
+        self.jxl_dir = jxl_dir
+        self._items: OrderedDict[tuple[str, int, int] | bytes, Any] = OrderedDict()
         self._lock = threading.Lock()
 
     def __len__(self) -> int:
         with self._lock:
             return len(self._items)
 
-    def get(self, key: tuple[str, int, int]) -> Any | None:
+    def get(self, key: tuple[str, int, int] | bytes) -> Any | None:
         with self._lock:
             if key not in self._items:
                 return None
             self._items.move_to_end(key)
             return self._items[key]
 
-    def put(self, key: tuple[str, int, int], value: Any) -> None:
+    def put(self, key: tuple[str, int, int] | bytes, value: Any) -> None:
         with self._lock:
             self._items[key] = value
             self._items.move_to_end(key)
             while len(self._items) > self.limit:
                 self._items.popitem(last=False)
+
+
+JXL_DISK_SLOTS = 256
+_JXL_HEADER = struct.Struct(">32sII")
+_JXL_CACHE_BYTES = 256 * 1024
+
+
+def jxl_cache_dir() -> Path:
+    if sys.platform == "darwin":
+        base = Path.home() / "Library" / "Caches"
+    elif sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    else:
+        base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return base / "rn" / "jxl-v1"
+
+
+def _jxl_disk_entry(directory: Path, path: Path) -> tuple[Path, bytes]:
+    info = path.stat()
+    revision = (
+        str(path.absolute()),
+        info.st_dev,
+        info.st_ino,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+        THUMB_EDGE,
+    )
+    digest = hashlib.sha256(repr(revision).encode()).digest()
+    # Fixed slots bound storage without directory scans or LRU bookkeeping.
+    return directory / f"{int.from_bytes(digest[:4], 'big') % JXL_DISK_SLOTS}.thumb", digest
+
+
+def _read_jxl_disk(entry: tuple[Path, bytes]) -> tuple[PILImage.Image, int, int] | None:
+    path, digest = entry
+    try:
+        with path.open("rb") as handle:
+            header = handle.read(_JXL_HEADER.size)
+            if len(header) != _JXL_HEADER.size:
+                return None
+            cached, width, height = _JXL_HEADER.unpack(header)
+            if cached != digest or not width or not height:
+                return None
+            data = handle.read(_JXL_CACHE_BYTES + 1)
+        if len(data) > _JXL_CACHE_BYTES:
+            return None
+        with PILImage.open(BytesIO(data), formats=("WEBP",)) as image:
+            if max(image.size) <= THUMB_EDGE:
+                return image.copy(), width, height
+    except (OSError, ValueError, PILImage.DecompressionBombError):
+        pass
+    return None
+
+
+def _write_jxl_disk(entry: tuple[Path, bytes], thumb: tuple[PILImage.Image, int, int]) -> None:
+    path, digest = entry
+    image, width, height = thumb
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+        try:
+            with temporary.open("wb") as handle:
+                handle.write(_JXL_HEADER.pack(digest, width, height))
+                image.save(handle, format="WEBP", quality=82)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+    except (OSError, ValueError, struct.error):
+        pass
 
 
 def format_size(size: int) -> str:
@@ -187,7 +264,9 @@ def cache_key(path: Path) -> tuple[str, int, int] | None:
     return (str(path), stat.st_size, getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1e9)))
 
 
-def build_preview(path: Path, cache: ThumbCache) -> Preview:
+def build_preview(
+    path: Path, cache: ThumbCache, *, cancelled: Callable[[], bool] | None = None
+) -> Preview:
     """Caption, text, or thumbnail for one path. Does not touch the UI."""
     suffix = path.suffix.lower()
     try:
@@ -200,7 +279,7 @@ def build_preview(path: Path, cache: ThumbCache) -> Preview:
         return Preview(caption=f"{path.name}  video needs ffmpeg")
     needs_plugin = False
     if suffix in JXL_SUFFIXES:
-        thumb, needs_plugin = _jxl_thumb(path, cache)
+        thumb, needs_plugin = _jxl_thumb(path, cache, cancelled)
     elif suffix in RASTER_SUFFIXES or suffix in HEIF_SUFFIXES:
         thumb = _cached_thumb(path, cache)
     elif suffix in VIDEO_SUFFIXES:
@@ -278,9 +357,11 @@ def _cached_thumb(path: Path, cache: ThumbCache) -> tuple[PILImage.Image, int, i
     return packed
 
 
-def _open_thumb(path: Path) -> tuple[PILImage.Image, int, int] | None:
+def _open_thumb(path: Path, *, orient: bool = False) -> tuple[PILImage.Image, int, int] | None:
     try:
         with PILImage.open(path) as opened:
+            if orient:
+                ImageOps.exif_transpose(opened, in_place=True)
             return _frame_thumb(opened)
     except (OSError, UnidentifiedImageError, ValueError):
         return None
@@ -323,34 +404,48 @@ def _fit_thumb(opened: PILImage.Image) -> PILImage.Image:
 
 
 def _jxl_thumb(
-    path: Path, cache: ThumbCache
+    path: Path, cache: ThumbCache, cancelled: Callable[[], bool] | None
 ) -> tuple[tuple[PILImage.Image, int, int] | None, bool]:
-    """Thumbnail from djxl, then Pillow. The bool asks for the missing-plugin caption.
-
-    djxl success does not fall through to Pillow, including when the bytes are
-    not an image. Pillow runs only when djxl is missing, fails, or times out.
-    """
+    """Load a cached thumbnail or decode it with djxl and the optional plugin."""
     key = cache_key(path)
-    if key is not None:
-        cached = cache.get(key)
+    entry = None
+    if cache.jxl_dir is not None:
+        try:
+            entry = _jxl_disk_entry(cache.jxl_dir, path)
+        except OSError:
+            pass
+    memory_key = entry[1] if entry is not None else key
+    if memory_key is not None:
+        cached = cache.get(memory_key)
         if cached is not None:
             return cached, False
-    decoded = _djxl_image(path)
-    if decoded is not None:
-        blob, use_draft = decoded
-        packed = _thumb_bytes(blob, use_draft=use_draft)
-        if packed is not None and key is not None:
-            cache.put(key, packed)
-        return packed, False
-    if not jxl_ready():
-        return None, True
-    packed = _open_thumb(path)
-    if packed is not None and key is not None:
-        cache.put(key, packed)
+    packed = _read_jxl_disk(entry) if entry is not None else None
+    if packed is None:
+        decoded = _djxl_image(path, cancelled)
+        if cancelled is not None and cancelled():
+            return None, False
+        if decoded is not None:
+            blob, use_draft = decoded
+            packed = _thumb_bytes(blob, use_draft=use_draft)
+        elif jxl_ready():
+            packed = _open_thumb(path, orient=True)
+        else:
+            return None, True
+        if packed is not None and entry is not None and not (cancelled and cancelled()):
+            try:
+                unchanged = entry == _jxl_disk_entry(entry[0].parent, path)
+            except OSError:
+                unchanged = False
+            if unchanged:
+                _write_jxl_disk(entry, packed)
+    if packed is not None and memory_key is not None:
+        cache.put(memory_key, packed)
     return packed, False
 
 
-def _djxl_image(path: Path) -> tuple[bytes, bool] | None:
+def _djxl_image(
+    path: Path, cancelled: Callable[[], bool] | None = None
+) -> tuple[bytes, bool] | None:
     """JPEG or PNG bytes from djxl. The bool asks for Image.draft on a JPEG.
 
     None when djxl is missing, exits non-zero, times out, or returns nothing.
@@ -365,17 +460,31 @@ def _djxl_image(path: Path) -> tuple[bytes, bool] | None:
         args = [tool, "--quiet", "-s", "8", str(path), "-", "--output_format", "png"]
         use_draft = False
     try:
-        result = subprocess.run(
-            args,
-            capture_output=True,
-            timeout=DJXL_TIMEOUT,
-            check=False,
-        )
+        if cancelled is not None:
+            blob = _run_jxl_decoder(args, cancelled)
+            return (blob, use_draft) if blob else None
+        result = subprocess.run(args, capture_output=True, timeout=DJXL_TIMEOUT, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if result.returncode != 0 or not result.stdout:
         return None
     return result.stdout, use_draft
+
+
+def _run_jxl_decoder(args: list[str], cancelled: Callable[[], bool]) -> bytes | None:
+    if cancelled():
+        return None
+    deadline = time.monotonic() + DJXL_TIMEOUT
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        while not cancelled() and time.monotonic() < deadline:
+            try:
+                data, _ = process.communicate(timeout=0.05)
+            except subprocess.TimeoutExpired:
+                continue
+            return data if process.returncode == 0 else None
+        process.kill()
+        process.communicate()
+    return None
 
 
 def _thumb_bytes(blob: bytes, *, use_draft: bool) -> tuple[PILImage.Image, int, int] | None:
@@ -384,7 +493,9 @@ def _thumb_bytes(blob: bytes, *, use_draft: bool) -> tuple[PILImage.Image, int, 
             if use_draft:
                 width, height = opened.size
                 opened.draft("RGB", (THUMB_EDGE, THUMB_EDGE))
+                ImageOps.exif_transpose(opened, in_place=True)
                 return _fit_thumb(opened), width, height
+            ImageOps.exif_transpose(opened, in_place=True)
             return _frame_thumb(opened)
     except (OSError, UnidentifiedImageError, ValueError):
         return None

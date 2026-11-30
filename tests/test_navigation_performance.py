@@ -148,3 +148,40 @@ def test_name_cache_key_uses_stable_reader_identity(tmp_path: Path) -> None:
         assert app._names_key() == first
     finally:
         app.journal.cleanup()
+
+
+async def test_navigation_cancels_obsolete_jxl_decode(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from threading import Event
+
+    from tui_renamer import preview
+
+    started = Event()
+    stopped = Event()
+
+    def decode(_args, cancelled):
+        started.set()
+        for _ in range(80):
+            if cancelled():
+                stopped.set()
+                return None
+            Event().wait(0.025)
+        return None
+
+    monkeypatch.setattr(preview, "_run_jxl_decoder", decode)
+    monkeypatch.setattr(preview, "find_djxl", lambda: "djxl")
+    monkeypatch.setattr(preview, "jxl_cache_dir", lambda: tmp_path / "cache")
+    monkeypatch.setattr("tui_renamer.metadata.find_exiftool", lambda: None)
+    (tmp_path / "a.jxl").write_bytes(b"fixture")
+    (tmp_path / "b.txt").write_text("next preview")
+    app = RenamerApp(tmp_path)
+    async with app.run_test(size=(120, 42)) as pilot:
+        await wait_for_folder_load(app, pilot)
+        if not app.preview_on:
+            app.action_preview()
+        assert await asyncio.to_thread(started.wait, 2)
+        await pilot.press("j")
+        assert await asyncio.to_thread(stopped.wait, 1)
+        await pilot.pause(0.25)
+        assert "b.txt" in str(app.query_one("#preview-caption").render())
+        assert app.files[app._cursor].name == "b.txt"
