@@ -278,3 +278,50 @@ def _prvw_tag(payload: bytes) -> bytes:
         + len(payload).to_bytes(4, "big")
         + payload
     )
+
+
+def test_jxl_disk_cache_reuses_thumbnail_across_preview_sessions(tmp_path, monkeypatch):
+    from PIL import features
+
+    if not features.check("webp"):
+        import pytest
+
+        pytest.skip("Pillow has no WebP support")
+    frame = BytesIO()
+    Image.new("RGB", (320, 160)).save(frame, format="PNG")
+    seen = []
+
+    def decode(path, _cancelled):
+        seen.append(path)
+        return frame.getvalue(), False
+
+    monkeypatch.setattr("tui_renamer.preview._djxl_image", decode)
+    path = tmp_path / "sample.jxl"
+    path.write_bytes(b"JXL source")
+    directory = tmp_path / "cache"
+    cold = build_preview(path, ThumbCache(jxl_dir=directory))
+    warm = build_preview(path, ThumbCache(jxl_dir=directory))
+    assert cold.image is not None and warm.image is not None
+    assert cold.caption == warm.caption
+    assert cold.image.size == warm.image.size == (160, 80)
+    assert seen == [path]
+    assert path.read_bytes() == b"JXL source"
+
+    path.write_bytes(b"Updated source")
+    assert build_preview(path, ThumbCache(jxl_dir=directory)).show_image
+    assert seen == [path, path]
+
+
+def test_obsolete_jxl_decoder_is_killed_and_reaped():
+    import sys
+    import time
+
+    from tui_renamer.preview import _run_jxl_decoder
+
+    start = time.monotonic()
+    result = _run_jxl_decoder(
+        [sys.executable, "-c", "import time; time.sleep(20)"],
+        lambda: time.monotonic() - start > 0.1,
+    )
+    assert result is None
+    assert time.monotonic() - start < 4

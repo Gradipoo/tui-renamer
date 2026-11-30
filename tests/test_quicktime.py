@@ -198,3 +198,34 @@ def _exiftool_creation(*_args: object, **_kwargs: object) -> subprocess.Complete
         }
     ]
     return subprocess.CompletedProcess(args=["exiftool"], returncode=0, stdout=json.dumps(payload))
+
+
+def content_date(text: str) -> bytes:
+    data = box(b"data", struct.pack(">II", 1, 0) + text.encode("ascii"))
+    return box(b"udta", fullbox(b"meta", box(b"ilst", box(b"\xa9day", data))))
+
+
+def test_mp4_content_date_survives_large_unrelated_box_and_reaches_reconcile(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from tui_renamer.reconcile import reconcile_dates
+
+    monkeypatch.setattr("tui_renamer.metadata.subprocess.run", _forbid_exiftool)
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(
+        movie(box(b"free", b"\0" * (9 * 1024 * 1024)), content_date("2020-06-01T10:00:00-07:00"))
+    )
+    facts = inspect_file(path, RenameRules(), UTC)
+    assert facts.winner_source == "Q"
+    assert facts.winner_instant == CAPTURE
+    candidates = reconcile_dates(path.name, facts, UTC).candidates
+    embedded = next(item for item in candidates if item.label.startswith("MP4 content created"))
+    assert embedded.moment == CAPTURE and embedded.capture
+    assert read_quicktime(path).offset_text == "-07:00"
+
+
+def test_mp4_unzoned_content_date_is_labeled_and_year_alone_is_ignored() -> None:
+    clock = read_quicktime_bytes(movie(content_date("2020-06-01 10:00:00")))
+    assert clock.naive == datetime(2020, 6, 1, 10)
+    assert clock.offset is None and "timezone assumed" in clock.label
+    assert read_quicktime_bytes(movie(content_date("2020"))).naive is None

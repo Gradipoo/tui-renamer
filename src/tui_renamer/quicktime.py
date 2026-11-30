@@ -1,8 +1,8 @@
 """Read a capture time from a QuickTime or MP4 file.
 
-No extra packages. The walker reads `moov` only, and stops at 8MB.
+No extra packages. The walker skips unrelated boxes and bounds metadata reads.
 `com.apple.quicktime.creationdate` wins when the string has a timezone.
-Otherwise the `mvhd` creation time is used, counted from 1904-01-01 UTC.
+The `©day` tag can supply a date, and `mvhd` is counted from 1904-01-01 UTC.
 """
 
 from __future__ import annotations
@@ -11,8 +11,9 @@ import struct
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
+from typing import BinaryIO
 
-MOOV_CAP = 8 * 1024 * 1024
+META_CAP = 8 * 1024 * 1024
 QT_EPOCH = datetime(1904, 1, 1, tzinfo=timezone.utc)
 CREATION_KEY = "com.apple.quicktime.creationdate"
 _CONTAINERS = frozenset({b"udta"})
@@ -44,9 +45,9 @@ def read_quicktime(path: Path) -> QuickTimeClock:
                 if offset + box_size > file_size:
                     break
                 if box_type == b"moov":
-                    handle.seek(offset + header_len)
-                    payload = handle.read(min(box_size - header_len, MOOV_CAP))
-                    return _clock_from_moov(payload)
+                    found = _Found()
+                    _scan(handle, offset + header_len, offset + box_size, found, 0)
+                    return _choose_clock(found)
                 offset += box_size
     except OSError:
         return empty
@@ -64,57 +65,81 @@ def parse_creationdate(text: str) -> QuickTimeClock | None:
     return QuickTimeClock(naive, offset, "QuickTime creation date", offset_text)
 
 
-def _clock_from_moov(data: bytes) -> QuickTimeClock:
-    found = _Found()
-    _scan(data, 0, len(data), found, 0)
-    if found.creation:
-        parsed = parse_creationdate(found.creation)
-        if parsed is not None:
-            return parsed
+def _choose_clock(found: _Found) -> QuickTimeClock:
+    unzoned = None
+    for text, label in (
+        (found.creation, "QuickTime creation date"),
+        (found.day, "MP4 content created date"),
+    ):
+        if text is None:
+            continue
+        value = text.strip()
+        if value.endswith(" UTC"):
+            value = value[:-4] + "Z"
+        parsed = _split_iso(value)
+        if parsed is None:
+            continue
+        naive, offset, offset_text = parsed
+        if offset is not None:
+            return QuickTimeClock(naive, offset, label, offset_text)
+        if unzoned is None:
+            unzoned = QuickTimeClock(naive, None, f"{label} (timezone assumed)", "")
     if found.mvhd is not None:
         return QuickTimeClock(found.mvhd, timezone.utc, "QuickTime mvhd", "+00:00")
-    return QuickTimeClock(None, None, "", "")
+    return unzoned or QuickTimeClock(None, None, "", "")
 
 
+@dataclass
 class _Found:
-    def __init__(self) -> None:
-        self.mvhd: datetime | None = None
-        self.creation: str | None = None
+    mvhd: datetime | None = None
+    creation: str | None = None
+    day: str | None = None
 
 
-def _scan(data: bytes, start: int, end: int, found: _Found, depth: int) -> None:
+def _scan(handle: BinaryIO, start: int, end: int, found: _Found, depth: int) -> None:
     if depth > 6:
         return
-    for box_type, payload_start, payload_end in _iter_boxes(data, start, end):
-        if box_type == b"mvhd" and found.mvhd is None:
-            found.mvhd = _mvhd_time(data, payload_start, payload_end)
-        elif box_type == b"meta":
-            text = _creation_in_meta(data, payload_start, payload_end)
-            if text and found.creation is None:
-                found.creation = text
-        elif box_type in _CONTAINERS:
-            _scan(data, payload_start, payload_end, found, depth + 1)
+    pos = start
+    while pos + 8 <= end:
+        handle.seek(pos)
+        header = handle.read(min(16, end - pos))
+        if len(header) < 8:
+            break
+        size, kind, length = _header(header, end - pos)
+        if size is None or length is None or size > end - pos:
+            break
+        payload_start = pos + length
+        payload_size = size - length
+        if kind == b"mvhd" and found.mvhd is None:
+            handle.seek(payload_start)
+            data = handle.read(min(payload_size, 12))
+            found.mvhd = _mvhd_time(data, 0, len(data))
+        elif kind == b"meta" and payload_size <= META_CAP:
+            handle.seek(payload_start)
+            creation, day = _dates_in_meta(handle.read(payload_size))
+            found.creation = found.creation or creation
+            found.day = found.day or day
+        elif kind in _CONTAINERS:
+            _scan(handle, payload_start, pos + size, found, depth + 1)
+        pos += size
 
 
-def _creation_in_meta(data: bytes, start: int, end: int) -> str | None:
-    """`meta` is a full box: skip the version and flags, then read keys and ilst."""
-    child = start + 4
-    if child > end:
-        return None
+def _dates_in_meta(data: bytes) -> tuple[str | None, str | None]:
+    """Read keyed QuickTime metadata and the MP4/iTunes date tag."""
+    children = _iter_boxes(data, 4, len(data))
     names: list[str] = []
-    for box_type, payload_start, payload_end in _iter_boxes(data, child, end):
-        if box_type == b"keys":
-            names = _key_names(data, payload_start, payload_end)
-    if CREATION_KEY not in names:
-        return None
-    index = names.index(CREATION_KEY) + 1
-    for box_type, payload_start, payload_end in _iter_boxes(data, child, end):
-        if box_type != b"ilst":
-            continue
-        text = _ilst_text(data, payload_start, payload_end, index)
-        if text:
-            return text
-    return None
+    for kind, start, end in children:
+        if kind == b"keys":
+            names = _key_names(data, start, end)
+            break
+    creation = day = None
+    for kind, start, end in children:
+        if kind == b"ilst":
+            if CREATION_KEY in names:
+                index = names.index(CREATION_KEY) + 1
+                creation = creation or _ilst_text(data, start, end, index.to_bytes(4, "big"))
+            day = day or _ilst_text(data, start, end, b"\xa9day")
+    return creation, day
 
 
 def _key_names(data: bytes, start: int, end: int) -> list[str]:
@@ -141,8 +166,7 @@ def _key_names(data: bytes, start: int, end: int) -> list[str]:
     return names
 
 
-def _ilst_text(data: bytes, start: int, end: int, index: int) -> str | None:
-    wanted = index.to_bytes(4, "big")
+def _ilst_text(data: bytes, start: int, end: int, wanted: bytes) -> str | None:
     for box_type, payload_start, payload_end in _iter_boxes(data, start, end):
         if box_type != wanted:
             continue

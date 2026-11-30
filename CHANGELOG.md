@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.1.26
+
+- Cancel obsolete JPEG XL decodes and reuse a bounded local WebP thumbnail cache.
+- Read complete MP4 content-created dates and skip unrelated boxes when locating movie metadata.
+
 ## 0.1.25
 
 - Stage each marked file's own timestamp from a chosen date source in earliest-date review.

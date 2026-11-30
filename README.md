@@ -298,7 +298,7 @@ hidden targets if there are any.
 
 ## Pictures
 
-`P` shows or hides the preview. That choice is remembered, and so is a zoom from `1` through `4`. Preview starts on, and there is no zoom, until you change them. Ctrl+0 resets both. Only the highlighted file is drawn. GIF, video, JPEG XL, and Canon CR3 follow the format rules in the install section. Video needs `ffmpeg` for a single frame. JPEG XL preview uses `djxl` when it is on `PATH`.
+`P` shows or hides the preview. That choice is remembered, and so is a zoom from `1` through `4`. Preview starts on, and there is no zoom, until you change them. Ctrl+0 resets both. Only the highlighted file is drawn. JPEG XL decoding runs in the background. Moving off a file stops an active `djxl` decode, and a bounded local WebP cache reuses completed thumbnails across launches. GIF, video, JPEG XL, and Canon CR3 follow the format rules in the install section. Video needs `ffmpeg` for a single frame. JPEG XL preview uses `djxl` when it is on `PATH`.
 
 | Terminal | What you see |
 | --- | --- |
@@ -494,7 +494,7 @@ Esc closes find first, then leaves a zoomed pane, then leaves visual, filename d
 
 `!` on a row means the timestamp you chose is not the oldest of modified and original. The `!` key jumps to the next warning, and `@` jumps to the previous one.
 
-MOV, MP4, and M4V use the QuickTime creation date when the file stores one. That source is Q. A video with no capture date is not marked as missing EXIF. `exiftool` is only a fallback for reading those files, and it is still required to write video, HEIC, PNG, CR3, and JPEG XL dates. JPEG XL dates are read from the Exif box, then exiftool, without the plugin. Preview uses `djxl` when it is on `PATH`.
+MOV, MP4, and M4V can use a QuickTime creation date, an MP4 content-created date, or a movie header timestamp. These embedded sources are labeled Q. A date without an offset uses the selected timezone and is marked as assumed. A video with no capture date is not marked as missing EXIF. `exiftool` is only a fallback for reading those files, and it is still required to write video, HEIC, PNG, CR3, and JPEG XL dates. JPEG XL dates are read from the Exif box, then exiftool, without the plugin. Preview uses `djxl` when it is on `PATH`.
 
 Locked names stay put when you change toggles. A manual edit is used until you lock that file. Refresh retains selection, locks, manual names, and photo-review staging for files still present.
 
